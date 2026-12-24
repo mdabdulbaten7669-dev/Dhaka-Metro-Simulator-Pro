@@ -11,24 +11,7 @@ else
   npx cap sync android
 fi
 
-node <<'EOF'
-const fs = require('fs');
-const p = 'android/app/src/main/AndroidManifest.xml';
-let xml = fs.readFileSync(p, 'utf8');
-if (!xml.includes('android:screenOrientation=')) {
-  xml = xml.replace(
-    /<activity([^>]*?)android:name="[^"]*MainActivity"/,
-    '<activity$1android:name=".MainActivity" android:screenOrientation="sensorLandscape"'
-  );
-  if (!xml.includes('android:screenOrientation=')) {
-    xml = xml.replace(/<activity\b/, '<activity android:screenOrientation="sensorLandscape"');
-  }
-} else {
-  xml = xml.replace(/android:screenOrientation="[^"]*"/g, 'android:screenOrientation="sensorLandscape"');
-}
-fs.writeFileSync(p, xml, 'utf8');
-console.log('Updated AndroidManifest.xml for sensorLandscape');
-EOF
+node scripts/patch-android-manifest.mjs
 
 npx cap sync android
 

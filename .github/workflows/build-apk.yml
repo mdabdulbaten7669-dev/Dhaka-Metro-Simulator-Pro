@@ -6,10 +6,14 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-android-apk:
     name: Compile Dhaka Metro Pro APK
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -27,7 +31,18 @@ jobs:
           java-version: '21'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+
+      - name: Ensure Android API 37 SDK & accept licenses
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || \
+            sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;36.0.0" || \
+            echo "Continuing with pre-installed Android SDK packages..."
+          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
+          fi
+          ls -la "$ANDROID_HOME/platforms" || true
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
@@ -44,28 +59,7 @@ jobs:
           fi
 
       - name: Force sensorLandscape orientation in AndroidManifest.xml
-        run: |
-          node <<'EOF'
-          const fs = require('fs');
-          const p = 'android/app/src/main/AndroidManifest.xml';
-          let xml = fs.readFileSync(p, 'utf8');
-          if (!xml.includes('android:screenOrientation=')) {
-            xml = xml.replace(
-              /<activity([^>]*?)android:name="[^"]*MainActivity"/,
-              '<activity$1android:name=".MainActivity" android:screenOrientation="sensorLandscape"'
-            );
-            if (!xml.includes('android:screenOrientation=')) {
-              xml = xml.replace(/<activity\b/, '<activity android:screenOrientation="sensorLandscape"');
-            }
-          } else {
-            xml = xml.replace(/android:screenOrientation="[^"]*"/g, 'android:screenOrientation="sensorLandscape"');
-          }
-          if (!xml.includes('android:exported=')) {
-            xml = xml.replace(/<activity\b/, '<activity android:exported="true"');
-          }
-          fs.writeFileSync(p, xml, 'utf8');
-          console.log('Updated AndroidManifest.xml for sensorLandscape');
-          EOF
+        run: node scripts/patch-android-manifest.mjs
 
       - name: Sync web assets to Android
         run: npx cap sync android
@@ -74,7 +68,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Copy APK to apk-output
         run: |
@@ -87,4 +81,5 @@ jobs:
         with:
           name: Dhaka-Metro-Simulator-Pro-APK
           path: apk-output/Dhaka-Metro-Simulator-Pro.apk
+          if-no-files-found: error
           retention-days: 30
