@@ -1,0 +1,6 @@
+{
+  "name": "Dhaka Metro Simulator: MRT Line-6 Pro",
+  "description": "Hyper-realistic 3D elevated metro train simulation along Dhaka MRT Line-6 featuring all 16 stations, authentic VVVF traction audio, interactive 3D driver cab, weather modes, missions, and Capacitor Android APK build pipeline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

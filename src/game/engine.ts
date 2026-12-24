@@ -1,0 +1,3210 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { MetroAudioEngine } from './audioEngine';
+import {
+  calculateMrtFareTaka,
+  CAR_GAP_M,
+  CAR_LENGTH_M,
+  FARE_POLICY_META,
+  getLiveryById,
+  getSpeedLimitAtZ,
+  getTrackCenterX,
+  getTrackYaw,
+  MISSIONS,
+  STATIONS,
+  TOTAL_LINE_LENGTH_M,
+  TRACK_GAUGE_OFFSET_X,
+  TRAIN_CAR_COUNT,
+  VIADUCT_HEIGHT_M,
+  WEATHER_META,
+} from './mrtData';
+import {
+  CabClusterCanvas,
+  createArrivalBoardTexture,
+  createBuildingFacadeTextures,
+  createConcreteTexture,
+  createContactShadowTexture,
+  createPillarLabelTexture,
+  createRoadTexture,
+  createSkyDomeTexture,
+  createStationSignTexture,
+  createTrackBedTexture,
+} from './textures';
+import type {
+  AnnouncementItem,
+  AppScreen,
+  CameraMode,
+  CardTapEvent,
+  ControlMode,
+  DirectionMode,
+  HeadlightMode,
+  HudSnapshot,
+  LiveryDef,
+  MissionDef,
+  NotchValue,
+  PlayerSave,
+  RunResultSummary,
+  StationDef,
+  StopEvaluation,
+  WeatherPreset,
+} from './types';
+
+// Pre-allocated math helpers for zero GC in render loop
+const _dummy = new THREE.Object3D();
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _targetCamPos = new THREE.Vector3();
+const _targetLookAt = new THREE.Vector3();
+const _currentLookAt = new THREE.Vector3();
+const _color = new THREE.Color();
+
+interface StationRuntime {
+  def: StationDef;
+  group: THREE.Group;
+  psdDoorsLeft: THREE.Mesh[];
+  psdDoorsRight: THREE.Mesh[];
+  psdIndicators: THREE.MeshStandardMaterial[];
+  afcReaderMats: THREE.MeshStandardMaterial[];
+  afcFlaps: THREE.Mesh[];
+  passengers: Array<{
+    group: THREE.Group;
+    baseLocalX: number;
+    baseLocalZ: number;
+    side: number;
+    walkPhase: number;
+    walkDir: number; // -1 boarding, +1 exiting
+  }>;
+  boardMaterial: THREE.MeshStandardMaterial;
+  canopyLightMat: THREE.MeshStandardMaterial;
+  stopMarkerMat: THREE.MeshBasicMaterial;
+}
+
+interface TrainCarRuntime {
+  group: THREE.Group;
+  doorsLeft: THREE.Mesh[];
+  doorsRight: THREE.Mesh[];
+  wheels: THREE.Object3D[];
+}
+
+interface TrafficVehicle {
+  zOffset: number; // Relative to corridor window
+  laneX: number;
+  speed: number; // m/s
+  type: number; // 0=bus, 1=sedan, 2=cng
+  colorHex: number;
+}
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export interface EngineCallbacks {
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onStopEvaluated: (evalResult: StopEvaluation, stationIndex: number) => void;
+  onRunFinished: (summary: RunResultSummary, missionId: string | null) => void;
+  onDistanceTick: (deltaKm: number, inRain: boolean) => void;
+}
+
+const CORRIDOR_HALF_SPAN = 420; // meters rendered around train
+const VIADUCT_SEG_LEN = 20; // meters per viaduct segment
+const VIADUCT_COUNT = Math.floor((CORRIDOR_HALF_SPAN * 2) / VIADUCT_SEG_LEN) + 2;
+const PILLAR_SPACING = 24;
+const PILLAR_COUNT = 38;
+const MAST_SPACING = 28;
+const MAST_COUNT = 34;
+
+export class DhakaMetroEngine {
+  private readonly mountEl: HTMLElement;
+  private readonly callbacks: EngineCallbacks;
+  public readonly audio: MetroAudioEngine;
+
+  private renderer!: THREE.WebGLRenderer;
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private isSoftwareGl = false;
+  private maxAnisotropy = 4;
+
+  // Lighting & Sky
+  private sunLight!: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private rimLight!: THREE.DirectionalLight;
+  private fog!: THREE.FogExp2;
+  private skyDome!: THREE.Mesh;
+  private skyTextures: Record<WeatherPreset, THREE.CanvasTexture>;
+
+  // Shared materials updated by livery/weather
+  private bodyMat!: THREE.MeshPhysicalMaterial;
+  private primaryStripeMat!: THREE.MeshStandardMaterial;
+  private accentStripeMat!: THREE.MeshStandardMaterial;
+  private roofMat!: THREE.MeshStandardMaterial;
+  private cabFrameMat!: THREE.MeshStandardMaterial;
+  private windowEmissiveMat!: THREE.MeshStandardMaterial;
+  private buildingMat!: THREE.MeshStandardMaterial;
+  private headlightBeamMat!: THREE.MeshBasicMaterial;
+  private headlightLensMat!: THREE.MeshBasicMaterial;
+  private headlightSpot!: THREE.SpotLight;
+
+  // Procedural corridor pools (instanced for 60 FPS across 20.1 km)
+  private viaductSpans!: THREE.InstancedMesh;
+  private parapetLeft!: THREE.InstancedMesh;
+  private parapetRight!: THREE.InstancedMesh;
+  private railLeftA!: THREE.InstancedMesh;
+  private railLeftB!: THREE.InstancedMesh;
+  private railRightA!: THREE.InstancedMesh;
+  private railRightB!: THREE.InstancedMesh;
+  private thirdRailL!: THREE.InstancedMesh;
+  private thirdRailR!: THREE.InstancedMesh;
+  private roadMesh!: THREE.InstancedMesh;
+  private pillars!: THREE.InstancedMesh;
+  private pillarCaps!: THREE.InstancedMesh;
+  private catenaryMasts!: THREE.InstancedMesh;
+  private catenaryArms!: THREE.InstancedMesh;
+  private catenaryWires!: THREE.InstancedMesh;
+  private streetLamps!: THREE.InstancedMesh;
+  private buildings!: THREE.InstancedMesh;
+  private waterTanks!: THREE.InstancedMesh;
+  private treeTrunks!: THREE.InstancedMesh;
+  private treeCanopies!: THREE.InstancedMesh;
+  private mosquesGroup!: THREE.Group;
+  private flyoversGroup!: THREE.Group;
+  private trafficMeshes!: THREE.InstancedMesh;
+  private trafficLights!: THREE.InstancedMesh;
+  private trafficVehicles: TrafficVehicle[] = [];
+
+  // All 16 MRT Line-6 stations
+  private stations: StationRuntime[] = [];
+
+  // Hero 6-car train + 3D cab interior + wipers + sparks
+  private trainCars: TrainCarRuntime[] = [];
+  private cabInteriorGroup!: THREE.Group;
+  private leadNoseMesh!: THREE.Mesh;
+  private leadWindshieldMesh!: THREE.Mesh;
+  private cabLeverPivot!: THREE.Group;
+  private cabDirLever!: THREE.Mesh;
+  private cabEBrakeBtn!: THREE.Mesh;
+  private cabCluster!: CabClusterCanvas;
+  private wiperLeft!: THREE.Group;
+  private wiperRight!: THREE.Group;
+  private wiperExtLeft!: THREE.Group;
+  private wiperExtRight!: THREE.Group;
+  private pantographArm!: THREE.Group;
+  private sparkGroup!: THREE.Group;
+  private sparkPoints!: THREE.Points;
+  private sparkVel: Float32Array;
+  private sparkLife: Float32Array;
+  private sparkLight!: THREE.PointLight;
+  private rainLines!: THREE.LineSegments;
+  private rainPositions!: Float32Array;
+  private headlightCones: THREE.Mesh[] = [];
+  private groundPlane!: THREE.Mesh;
+
+  // Oncoming opposite-bound MRT Line-6 train & live 3-aspect track signals
+  private oncomingCars: THREE.Group[] = [];
+  private oncomingZ = 1400;
+  private oncomingWhooshPlayed = false;
+  private blockSignals: Array<{
+    z: number;
+    green: THREE.MeshBasicMaterial;
+    yellow: THREE.MeshBasicMaterial;
+    red: THREE.MeshBasicMaterial;
+  }> = [];
+
+  // Smooth train-local camera offset state (eliminates world-space lag jitter!)
+  private smoothCamOffset = new THREE.Vector3(0, 3.0, 8.25);
+  private smoothLookOffset = new THREE.Vector3(0, 2.38, 68);
+  private lastCameraMode: CameraMode = 'cab';
+
+  // Simulation state (isolated from React renders)
+  private screen: AppScreen = 'menu';
+  private activeMission: MissionDef | null = null;
+  private startStationIndex = 0;
+  private endStationIndex = 15;
+  private zMeters = 0; // Lead nose position along 20.1 km line
+  private speedMs = 0; // m/s signed
+  private lastAccelMs2 = 0;
+  private notch: NotchValue = 0;
+  private casualThrottle = 0; // -1..1
+  private direction: DirectionMode = 'FWD';
+  private eBrakeActive = false;
+  private atoEnabled = false;
+  private atoDwellTimer = 0;
+  private controlMode: ControlMode = 'pro';
+  private weather: WeatherPreset = 'morning';
+  private cameraMode: CameraMode = 'cab';
+  private headlightsOn = true;
+  private headlightMode: HeadlightMode = 1; // 0=off, 1=low, 2=high
+  private cabinLightsOn = true;
+  private wipersOn = false;
+  private doorsOpen = false;
+  private doorProgress = 0;
+  private boardingProgress = 0;
+  private hornActive = false;
+  private simTimeSec = 0;
+  private runElapsedSec = 0;
+  private clockBaseMinutes = 7 * 60 + 30;
+  private scheduledArrivalSec = 170;
+  private sessionTaka = 0;
+  private sessionFareTaka = 0;
+  private sessionAncillaryTaka = 0;
+  private sessionOperatingCostTaka = 0;
+  private sessionRapidPassCount = 0;
+  private sessionSjtCount = 0;
+  private lastCardTapEvent: CardTapEvent | null = null;
+  private cardTapSoundCooldown = 0;
+  private servedStations: Set<number> = new Set();
+  private lastStopEval: StopEvaluation | null = null;
+  private stopErrors: number[] = [];
+  private perfectStops = 0;
+  private overspeedSeconds = 0;
+  private passengersOnboard = 128;
+  private totalPassengersCarried = 128;
+  private comfortScore = 100;
+  private activeAnnouncement: AnnouncementItem | null = null;
+  private announcedWelcome = false;
+  private announcedApproachIdx = -1;
+  private announcedNextIdx = -1;
+  private announcedEBrake = false;
+  private errorBanner: string | null = null;
+  private errorBannerTimer = 0;
+  private distanceAccumM = 0;
+  private wiperAngle = 0;
+  private rainDropSparkCooldown = 0;
+  private lastClusterUpdate = 0;
+  private lastHudPush = 0;
+  private currentSave: PlayerSave;
+  private lastCorridorSnapZ = -999999;
+
+  // Loop & lifecycle
+  private frameId = 0;
+  private lastTime = 0;
+  private disposed = false;
+  private contextLost = false;
+  private texturesToDispose: THREE.Texture[] = [];
+  private geometriesToDispose: THREE.BufferGeometry[] = [];
+  private materialsToDispose: THREE.Material[] = [];
+
+  constructor(mountEl: HTMLElement, initialSave: PlayerSave, callbacks: EngineCallbacks) {
+    this.mountEl = mountEl;
+    this.currentSave = initialSave;
+    this.callbacks = callbacks;
+    this.audio = new MetroAudioEngine();
+    this.audio.setAnnouncementListener((item) => {
+      this.activeAnnouncement = item;
+      this.pushHudSnapshot(true);
+    });
+    this.audio.setConfig(
+      initialSave.settings.muted,
+      initialSave.settings.volume,
+      initialSave.settings.announcements,
+      initialSave.settings.announcementLang ?? 'both'
+    );
+    this.controlMode = initialSave.settings.controlMode;
+    this.weather = initialSave.settings.defaultWeather;
+
+    this.sparkVel = new Float32Array(28 * 3);
+    this.sparkLife = new Float32Array(28);
+    this.skyTextures = {} as Record<WeatherPreset, THREE.CanvasTexture>;
+
+    this.initRendererAndScene();
+    this.buildSkyAndLights();
+    this.buildSharedMaterials();
+    this.buildCorridorPools();
+    this.buildDhakaLandmarks();
+    this.buildAllStations();
+    this.buildTrainAndCab();
+    this.buildOncomingTrainAndSignals();
+    this.buildWeatherAndSparks();
+
+    this.applyLivery(getLiveryById(initialSave.equippedLivery));
+    this.applyWeather(this.weather);
+    this.updateCorridorGeometry(0, true);
+    this.updateTrainTransform(0);
+    this.pushHudSnapshot(true);
+
+    window.addEventListener('resize', this.handleResize);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    this.lastTime = performance.now();
+    this.scheduleNextFrame();
+  }
+
+  private initRendererAndScene(): void {
+    this.isSoftwareGl = detectSoftwareWebGL();
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const w = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
+    this.renderer.setSize(w, h);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.mountEl.innerHTML = '';
+    this.mountEl.appendChild(this.renderer.domElement);
+
+    this.maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy() || 4);
+
+    this.scene = new THREE.Scene();
+    this.fog = new THREE.FogExp2(0xb6d9ee, 0.0022);
+    this.scene.fog = this.fog;
+
+    // Mandatory studio environment map via RoomEnvironment on EVERY device
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = envTex;
+    this.texturesToDispose.push(envTex);
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.25, 1100);
+    this.camera.position.set(16, 17, -28);
+    _currentLookAt.set(0, 12, 20);
+    this.camera.lookAt(_currentLookAt);
+  }
+
+  private buildSkyAndLights(): void {
+    this.skyTextures.morning = createSkyDomeTexture('#2f78b7', '#7fb9e5', '#cbe3f2', 'rgba(255,244,200,0.55)');
+    this.skyTextures.sunset = createSkyDomeTexture('#2d2c59', '#b85b4c', '#e69b5a', 'rgba(255,180,90,0.65)');
+    this.skyTextures.night = createSkyDomeTexture('#040914', '#0b1629', '#16243a');
+    this.skyTextures.monsoon = createSkyDomeTexture('#18232c', '#293944', '#3d4f5a');
+    Object.values(this.skyTextures).forEach((t) => this.texturesToDispose.push(t));
+
+    const skyGeo = new THREE.SphereGeometry(780, 24, 16);
+    const skyMat = new THREE.MeshBasicMaterial({
+      map: this.skyTextures.morning,
+      side: THREE.BackSide,
+      fog: false,
+      depthWrite: false,
+    });
+    this.skyDome = new THREE.Mesh(skyGeo, skyMat);
+    this.scene.add(this.skyDome);
+    this.geometriesToDispose.push(skyGeo);
+    this.materialsToDispose.push(skyMat);
+
+    // 3-point outdoor lighting rig
+    this.hemiLight = new THREE.HemisphereLight(0xd9eeff, 0x455346, 0.85);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff1d6, 2.2);
+    this.sunLight.position.set(70, 95, 45);
+    if (!this.isSoftwareGl) {
+      this.sunLight.castShadow = true;
+      this.sunLight.shadow.mapSize.set(2048, 2048);
+      const d = 90;
+      this.sunLight.shadow.camera.left = -d;
+      this.sunLight.shadow.camera.right = d;
+      this.sunLight.shadow.camera.top = d;
+      this.sunLight.shadow.camera.bottom = -d;
+      this.sunLight.shadow.camera.near = 10;
+      this.sunLight.shadow.camera.far = 260;
+      this.sunLight.shadow.bias = -0.0005;
+      this.sunLight.shadow.normalBias = 0.03;
+    }
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.rimLight = new THREE.DirectionalLight(0x88c7f2, 0.45);
+    this.rimLight.position.set(-60, 40, -50);
+    this.scene.add(this.rimLight);
+
+    // Continuous ground plane moving under Dhaka
+    const groundGeo = new THREE.PlaneGeometry(1600, 1600);
+    groundGeo.rotateX(-Math.PI / 2);
+    const groundMat = new THREE.MeshStandardMaterial({
+      color: 0x3b453c,
+      roughness: 0.94,
+      metalness: 0.0,
+    });
+    this.groundPlane = new THREE.Mesh(groundGeo, groundMat);
+    this.groundPlane.position.y = 0;
+    this.groundPlane.receiveShadow = true;
+    this.scene.add(this.groundPlane);
+    this.geometriesToDispose.push(groundGeo);
+    this.materialsToDispose.push(groundMat);
+  }
+
+  private buildSharedMaterials(): void {
+    const facade = createBuildingFacadeTextures(this.maxAnisotropy);
+    this.texturesToDispose.push(facade.map, facade.emissiveMap);
+
+    this.buildingMat = new THREE.MeshStandardMaterial({
+      map: facade.map,
+      emissive: new THREE.Color(0xffdfa8),
+      emissiveMap: facade.emissiveMap,
+      emissiveIntensity: 0.0,
+      roughness: 0.78,
+      metalness: 0.12,
+    });
+
+    this.bodyMat = new THREE.MeshPhysicalMaterial({
+      color: 0xd6dee0,
+      metalness: 0.72,
+      roughness: 0.28,
+      clearcoat: 0.65,
+      clearcoatRoughness: 0.18,
+    });
+
+    this.primaryStripeMat = new THREE.MeshStandardMaterial({
+      color: 0x008c45,
+      roughness: 0.35,
+      metalness: 0.18,
+    });
+
+    this.accentStripeMat = new THREE.MeshStandardMaterial({
+      color: 0xd62828,
+      roughness: 0.35,
+      metalness: 0.15,
+    });
+
+    this.roofMat = new THREE.MeshStandardMaterial({
+      color: 0x5b676b,
+      roughness: 0.52,
+      metalness: 0.45,
+    });
+
+    this.cabFrameMat = new THREE.MeshStandardMaterial({
+      color: 0x0f2b24,
+      roughness: 0.42,
+      metalness: 0.35,
+    });
+
+    this.windowEmissiveMat = new THREE.MeshStandardMaterial({
+      color: 0x16242a,
+      emissive: 0xfff0c8,
+      emissiveIntensity: 0.18,
+      roughness: 0.12,
+      metalness: 0.78,
+    });
+
+    this.headlightLensMat = new THREE.MeshBasicMaterial({ color: 0xfff9e6 });
+    this.headlightBeamMat = new THREE.MeshBasicMaterial({
+      color: 0xfff3c8,
+      transparent: true,
+      opacity: 0.06,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+
+    this.materialsToDispose.push(
+      this.buildingMat,
+      this.bodyMat,
+      this.primaryStripeMat,
+      this.accentStripeMat,
+      this.roofMat,
+      this.cabFrameMat,
+      this.windowEmissiveMat,
+      this.headlightLensMat,
+      this.headlightBeamMat
+    );
+  }
+
+  private buildCorridorPools(): void {
+    const concreteTex = createConcreteTexture(this.maxAnisotropy);
+    const roadTex = createRoadTexture(this.maxAnisotropy);
+    const trackTex = createTrackBedTexture(this.maxAnisotropy);
+    const pillarBadgeTex = createPillarLabelTexture('MRT-6', this.maxAnisotropy);
+    this.texturesToDispose.push(concreteTex, roadTex, trackTex, pillarBadgeTex);
+
+    const concreteMat = new THREE.MeshStandardMaterial({
+      map: concreteTex,
+      color: 0xc2c8c4,
+      roughness: 0.88,
+      metalness: 0.05,
+    });
+    const parapetMat = new THREE.MeshStandardMaterial({
+      color: 0xd0d7d3,
+      roughness: 0.75,
+      metalness: 0.05,
+    });
+    const trackMat = new THREE.MeshStandardMaterial({
+      map: trackTex,
+      roughness: 0.92,
+      metalness: 0.04,
+    });
+    const railSteelMat = new THREE.MeshStandardMaterial({
+      color: 0xaab2b5,
+      metalness: 0.92,
+      roughness: 0.24,
+    });
+    const thirdRailMat = new THREE.MeshStandardMaterial({
+      color: 0xc9a227,
+      roughness: 0.55,
+      metalness: 0.45,
+    });
+    const mastMat = new THREE.MeshStandardMaterial({
+      color: 0x5c6866,
+      roughness: 0.48,
+      metalness: 0.72,
+    });
+    const wireMat = new THREE.MeshBasicMaterial({ color: 0x22282a });
+    const roadMat = new THREE.MeshStandardMaterial({
+      map: roadTex,
+      roughness: 0.88,
+      metalness: 0.02,
+    });
+    const lampMat = new THREE.MeshStandardMaterial({
+      color: 0x3b4447,
+      emissive: 0xffd28a,
+      emissiveIntensity: 0.0,
+      roughness: 0.5,
+      metalness: 0.5,
+    });
+    const tankMat = new THREE.MeshStandardMaterial({
+      color: 0x1d4ed8,
+      roughness: 0.48,
+      metalness: 0.1,
+    });
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x59422e, roughness: 0.92 });
+    const canopyMat = new THREE.MeshStandardMaterial({ color: 0x2d6b34, roughness: 0.82 });
+    const trafficMat = new THREE.MeshStandardMaterial({ roughness: 0.42, metalness: 0.35 });
+    const trafficLightMat = new THREE.MeshBasicMaterial({ color: 0xfff2c2 });
+
+    this.materialsToDispose.push(
+      concreteMat,
+      parapetMat,
+      trackMat,
+      railSteelMat,
+      thirdRailMat,
+      mastMat,
+      wireMat,
+      roadMat,
+      lampMat,
+      tankMat,
+      trunkMat,
+      canopyMat,
+      trafficMat,
+      trafficLightMat
+    );
+
+    // Viaduct concrete box girder deck
+    const deckGeo = new THREE.BoxGeometry(9.6, 1.55, VIADUCT_SEG_LEN + 0.35);
+    this.viaductSpans = new THREE.InstancedMesh(deckGeo, [concreteMat, concreteMat, trackMat, concreteMat, concreteMat, concreteMat], VIADUCT_COUNT);
+    this.viaductSpans.receiveShadow = true;
+    this.viaductSpans.frustumCulled = false;
+
+    const paraGeo = new THREE.BoxGeometry(0.42, 1.25, VIADUCT_SEG_LEN + 0.35);
+    this.parapetLeft = new THREE.InstancedMesh(paraGeo, parapetMat, VIADUCT_COUNT);
+    this.parapetRight = new THREE.InstancedMesh(paraGeo, parapetMat, VIADUCT_COUNT);
+    this.parapetLeft.frustumCulled = false;
+    this.parapetRight.frustumCulled = false;
+
+    // Dual steel rails (left bound + right bound)
+    const railGeo = new THREE.BoxGeometry(0.12, 0.18, VIADUCT_SEG_LEN + 0.35);
+    this.railLeftA = new THREE.InstancedMesh(railGeo, railSteelMat, VIADUCT_COUNT);
+    this.railLeftB = new THREE.InstancedMesh(railGeo, railSteelMat, VIADUCT_COUNT);
+    this.railRightA = new THREE.InstancedMesh(railGeo, railSteelMat, VIADUCT_COUNT);
+    this.railRightB = new THREE.InstancedMesh(railGeo, railSteelMat, VIADUCT_COUNT);
+    [this.railLeftA, this.railLeftB, this.railRightA, this.railRightB].forEach((m) => (m.frustumCulled = false));
+
+    const thirdGeo = new THREE.BoxGeometry(0.18, 0.22, VIADUCT_SEG_LEN + 0.35);
+    this.thirdRailL = new THREE.InstancedMesh(thirdGeo, thirdRailMat, VIADUCT_COUNT);
+    this.thirdRailR = new THREE.InstancedMesh(thirdGeo, thirdRailMat, VIADUCT_COUNT);
+    this.thirdRailL.frustumCulled = false;
+    this.thirdRailR.frustumCulled = false;
+
+    // Dhaka arterial road beneath the viaduct
+    const roadGeo = new THREE.BoxGeometry(22, 0.08, VIADUCT_SEG_LEN + 0.5);
+    this.roadMesh = new THREE.InstancedMesh(roadGeo, roadMat, VIADUCT_COUNT);
+    this.roadMesh.receiveShadow = true;
+    this.roadMesh.frustumCulled = false;
+
+    // Numbered cylindrical concrete pillars + hammerhead pier caps
+    const pillarGeo = new THREE.CylinderGeometry(1.08, 1.24, VIADUCT_HEIGHT_M - 1.1, 14);
+    this.pillars = new THREE.InstancedMesh(pillarGeo, concreteMat, PILLAR_COUNT);
+    this.pillars.castShadow = !this.isSoftwareGl;
+    this.pillars.receiveShadow = true;
+    this.pillars.frustumCulled = false;
+
+    const capGeo = new THREE.BoxGeometry(7.2, 1.25, 2.4);
+    this.pillarCaps = new THREE.InstancedMesh(capGeo, concreteMat, PILLAR_COUNT);
+    this.pillarCaps.frustumCulled = false;
+
+    // Overhead catenary masts & drooping contact wires
+    const mastGeo = new THREE.BoxGeometry(0.28, 6.2, 0.28);
+    this.catenaryMasts = new THREE.InstancedMesh(mastGeo, mastMat, MAST_COUNT * 2);
+    this.catenaryMasts.frustumCulled = false;
+
+    const armGeo = new THREE.BoxGeometry(9.6, 0.22, 0.22);
+    this.catenaryArms = new THREE.InstancedMesh(armGeo, mastMat, MAST_COUNT);
+    this.catenaryArms.frustumCulled = false;
+
+    const wireGeo = new THREE.BoxGeometry(0.06, 0.06, VIADUCT_SEG_LEN + 0.45);
+    this.catenaryWires = new THREE.InstancedMesh(wireGeo, wireMat, VIADUCT_COUNT * 2);
+    this.catenaryWires.frustumCulled = false;
+
+    // Street lamps along boulevard below
+    const lampGeo = new THREE.BoxGeometry(0.35, 7.0, 0.35);
+    this.streetLamps = new THREE.InstancedMesh(lampGeo, lampMat, MAST_COUNT * 2);
+    this.streetLamps.frustumCulled = false;
+
+    // Multi-layered Dhaka skyline buildings + rooftop water tanks (180 instanced)
+    const bGeo = new THREE.BoxGeometry(1, 1, 1);
+    bGeo.translate(0, 0.5, 0); // Pivot at bottom-center
+    this.buildings = new THREE.InstancedMesh(bGeo, this.buildingMat, 180);
+    this.buildings.receiveShadow = true;
+    this.buildings.frustumCulled = false;
+
+    const tankGeo = new THREE.CylinderGeometry(0.85, 0.85, 1.9, 10);
+    tankGeo.translate(0, 0.95, 0);
+    this.waterTanks = new THREE.InstancedMesh(tankGeo, tankMat, 180);
+    this.waterTanks.frustumCulled = false;
+
+    // Roadside Dhaka trees (composite trunk + multi-lobe canopy)
+    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.36, 4.2, 7);
+    trunkGeo.translate(0, 2.1, 0);
+    this.treeTrunks = new THREE.InstancedMesh(trunkGeo, trunkMat, 110);
+    this.treeTrunks.frustumCulled = false;
+
+    const canopyGeo = new THREE.DodecahedronGeometry(2.6, 1);
+    canopyGeo.scale(1.15, 0.85, 1.15);
+    canopyGeo.translate(0, 5.2, 0);
+    this.treeCanopies = new THREE.InstancedMesh(canopyGeo, canopyMat, 110);
+    this.treeCanopies.frustumCulled = false;
+
+    // Moving street traffic below (buses, sedans, green CNG auto-rickshaws)
+    const vehicleGeo = new THREE.BoxGeometry(1, 1, 1);
+    vehicleGeo.translate(0, 0.5, 0);
+    const trafficCount = 46;
+    this.trafficMeshes = new THREE.InstancedMesh(vehicleGeo, trafficMat, trafficCount);
+    this.trafficMeshes.frustumCulled = false;
+    const tLightGeo = new THREE.BoxGeometry(1.4, 0.35, 0.25);
+    this.trafficLights = new THREE.InstancedMesh(tLightGeo, trafficLightMat, trafficCount);
+    this.trafficLights.frustumCulled = false;
+
+    const busColors = [0x0f766e, 0xdc2626, 0x1d4ed8, 0xf59e0b];
+    const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x3b82f6, 0xef4444];
+    for (let i = 0; i < trafficCount; i++) {
+      const side = i % 2 === 0 ? 1 : -1;
+      const lane = (i % 4 < 2 ? 4.2 : 7.8) * side;
+      const type = i % 5 === 0 ? 0 : i % 3 === 0 ? 2 : 1;
+      const colorHex =
+        type === 2
+          ? 0x059669 // Iconic Dhaka green CNG
+          : type === 0
+            ? busColors[i % busColors.length]
+            : carColors[i % carColors.length];
+      this.trafficVehicles.push({
+        zOffset: (i / trafficCount) * 780 - 390,
+        laneX: lane,
+        speed: side > 0 ? 9 + (i % 5) * 2.1 : -(9 + (i % 4) * 2.4),
+        type,
+        colorHex,
+      });
+      _color.setHex(colorHex);
+      this.trafficMeshes.setColorAt(i, _color);
+    }
+    if (this.trafficMeshes.instanceColor) this.trafficMeshes.instanceColor.needsUpdate = true;
+
+    this.scene.add(
+      this.viaductSpans,
+      this.parapetLeft,
+      this.parapetRight,
+      this.railLeftA,
+      this.railLeftB,
+      this.railRightA,
+      this.railRightB,
+      this.thirdRailL,
+      this.thirdRailR,
+      this.roadMesh,
+      this.pillars,
+      this.pillarCaps,
+      this.catenaryMasts,
+      this.catenaryArms,
+      this.catenaryWires,
+      this.streetLamps,
+      this.buildings,
+      this.waterTanks,
+      this.treeTrunks,
+      this.treeCanopies,
+      this.trafficMeshes,
+      this.trafficLights
+    );
+
+    this.geometriesToDispose.push(
+      deckGeo,
+      paraGeo,
+      railGeo,
+      thirdGeo,
+      roadGeo,
+      pillarGeo,
+      capGeo,
+      mastGeo,
+      armGeo,
+      wireGeo,
+      lampGeo,
+      bGeo,
+      tankGeo,
+      trunkGeo,
+      canopyGeo,
+      vehicleGeo,
+      tLightGeo
+    );
+  }
+
+  private buildDhakaLandmarks(): void {
+    // Iconic mosques with gleaming domes and minarets along the MRT corridor
+    this.mosquesGroup = new THREE.Group();
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0xf1ece0, roughness: 0.72 });
+    const domeMat = new THREE.MeshStandardMaterial({ color: 0x0b7547, roughness: 0.28, metalness: 0.4 });
+    const goldMat = new THREE.MeshStandardMaterial({ color: 0xe6b84c, roughness: 0.22, metalness: 0.85 });
+    const flyoverMat = new THREE.MeshStandardMaterial({ color: 0xa2a9a5, roughness: 0.86 });
+    this.materialsToDispose.push(wallMat, domeMat, goldMat, flyoverMat);
+
+    const mosqueZPositions = [1800, 4950, 7550, 10200, 14100, 17850];
+    mosqueZPositions.forEach((z, idx) => {
+      const m = new THREE.Group();
+      const side = idx % 2 === 0 ? -1 : 1;
+      const cx = getTrackCenterX(z) + side * 42;
+
+      const hall = new THREE.Mesh(new THREE.BoxGeometry(18, 12, 22), wallMat);
+      hall.position.y = 6;
+      const parapet = new THREE.Mesh(new THREE.BoxGeometry(18.8, 1.4, 22.8), domeMat);
+      parapet.position.y = 12.7;
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(5.6, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.55), domeMat);
+      dome.position.y = 13.0;
+      const finial = new THREE.Mesh(new THREE.ConeGeometry(0.45, 2.2, 8), goldMat);
+      finial.position.y = 19.3;
+
+      const minaretA = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.35, 31, 10), wallMat);
+      minaretA.position.set(8.2, 15.5, 9.5);
+      const minCapA = new THREE.Mesh(new THREE.SphereGeometry(1.3, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.6), domeMat);
+      minCapA.position.set(8.2, 31, 9.5);
+
+      const minaretB = minaretA.clone();
+      minaretB.position.set(-8.2, 15.5, -9.5);
+      const minCapB = minCapA.clone();
+      minCapB.position.set(-8.2, 31, -9.5);
+
+      m.add(hall, parapet, dome, finial, minaretA, minCapA, minaretB, minCapB);
+      m.position.set(cx, 0, z);
+      m.rotation.y = getTrackYaw(z);
+      this.mosquesGroup.add(m);
+    });
+    this.scene.add(this.mosquesGroup);
+
+    // Cross-arterial road flyovers beneath the metro viaduct (Bijoy Sarani / Farmgate / Kuril style)
+    this.flyoversGroup = new THREE.Group();
+    const flyoverZs = [6400, 11700, 13150, 15350];
+    flyoverZs.forEach((z) => {
+      const f = new THREE.Group();
+      const deck = new THREE.Mesh(new THREE.BoxGeometry(150, 1.2, 11), flyoverMat);
+      deck.position.y = 5.6;
+      const railL = new THREE.Mesh(new THREE.BoxGeometry(150, 0.9, 0.35), flyoverMat);
+      railL.position.set(0, 6.5, 5.4);
+      const railR = railL.clone();
+      railR.position.z = -5.4;
+      f.add(deck, railL, railR);
+
+      for (let px = -55; px <= 55; px += 27.5) {
+        if (Math.abs(px) < 16) continue;
+        const p = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.0, 5.6, 10), flyoverMat);
+        p.position.set(px, 2.8, 0);
+        f.add(p);
+      }
+
+      f.position.set(getTrackCenterX(z), 0, z);
+      f.rotation.y = getTrackYaw(z) + 0.08;
+      this.flyoversGroup.add(f);
+    });
+    this.scene.add(this.flyoversGroup);
+  }
+
+  private buildAllStations(): void {
+    const platMat = new THREE.MeshStandardMaterial({ color: 0xccd2ce, roughness: 0.78 });
+    const safetyYellowMat = new THREE.MeshStandardMaterial({ color: 0xe6b800, roughness: 0.55 });
+    const roofWhiteMat = new THREE.MeshStandardMaterial({ color: 0xeef3f1, roughness: 0.48, metalness: 0.25 });
+    const roofGreenMat = new THREE.MeshStandardMaterial({ color: 0x008c45, roughness: 0.38, metalness: 0.22 });
+    const redAccentMat = new THREE.MeshStandardMaterial({ color: 0xd62828, roughness: 0.38, metalness: 0.18 });
+    const psdFrameMat = new THREE.MeshStandardMaterial({ color: 0x1e2b27, roughness: 0.42, metalness: 0.65 });
+    const psdGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0xa7d7c5,
+      transparent: true,
+      opacity: 0.42,
+      roughness: 0.08,
+      metalness: 0.1,
+      depthWrite: false,
+    });
+    const passengerShirtColors = [0x0ea5e9, 0xf97316, 0xe11d48, 0x10b981, 0xfacc15, 0x8b5cf6, 0xf1f5f9];
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0x8c5a3c, roughness: 0.75 });
+    const pantMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+
+    this.materialsToDispose.push(
+      platMat,
+      safetyYellowMat,
+      roofWhiteMat,
+      roofGreenMat,
+      redAccentMat,
+      psdFrameMat,
+      psdGlassMat,
+      skinMat,
+      pantMat
+    );
+
+    const platLen = 148;
+    for (const def of STATIONS) {
+      const group = new THREE.Group();
+      const centerZ = def.distanceM - 48; // Stop marker aligns lead nose right at front of station
+      const cx = getTrackCenterX(centerZ);
+      const yaw = getTrackYaw(centerZ);
+      group.position.set(cx, 0, centerZ);
+      group.rotation.y = yaw;
+
+      // Concourse belly under tracks
+      const concourse = new THREE.Mesh(new THREE.BoxGeometry(19.5, 3.2, platLen), platMat);
+      concourse.position.y = VIADUCT_HEIGHT_M - 3.0;
+      group.add(concourse);
+
+      // Left & Right side platforms (height flush with train floor ~11.65)
+      const platY = VIADUCT_HEIGHT_M + 0.75;
+      const platGeo = new THREE.BoxGeometry(4.4, 1.5, platLen);
+      const pLeft = new THREE.Mesh(platGeo, platMat);
+      pLeft.position.set(-6.35, platY, 0);
+      pLeft.receiveShadow = true;
+
+      const pRight = new THREE.Mesh(platGeo, platMat);
+      pRight.position.set(6.35, platY, 0);
+      pRight.receiveShadow = true;
+      group.add(pLeft, pRight);
+
+      // Tactile yellow safety edges
+      const edgeGeo = new THREE.BoxGeometry(0.32, 0.06, platLen);
+      const edgeL = new THREE.Mesh(edgeGeo, safetyYellowMat);
+      edgeL.position.set(-4.35, platY + 0.76, 0);
+      const edgeR = new THREE.Mesh(edgeGeo, safetyYellowMat);
+      edgeR.position.set(4.35, platY + 0.76, 0);
+      group.add(edgeL, edgeR);
+
+      // Aerodynamic curved canopy roof (authentic Uttara/Motijheel wave steel canopy)
+      const canopyY = VIADUCT_HEIGHT_M + 7.6;
+      const canopyMain = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.55, platLen + 4), roofWhiteMat);
+      canopyMain.position.set(0, canopyY, 0);
+      const canopyStripeL = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.85, platLen + 4.4), roofGreenMat);
+      canopyStripeL.position.set(-10.15, canopyY - 0.1, 0);
+      const canopyStripeR = canopyStripeL.clone();
+      canopyStripeR.position.x = 10.15;
+      const canopyRedL = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.35, platLen + 4.5), redAccentMat);
+      canopyRedL.position.set(-10.38, canopyY - 0.55, 0);
+      const canopyRedR = canopyRedL.clone();
+      canopyRedR.position.x = 10.38;
+      group.add(canopyMain, canopyStripeL, canopyStripeR, canopyRedL, canopyRedR);
+
+      // Illuminated ceiling LED strips
+      const canopyLightMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: 0xecfdf5,
+        emissiveIntensity: 0.75,
+        roughness: 0.2,
+      });
+      this.materialsToDispose.push(canopyLightMat);
+      const ledL = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.12, platLen - 6), canopyLightMat);
+      ledL.position.set(-6.2, canopyY - 0.34, 0);
+      const ledR = ledL.clone();
+      ledR.position.x = 6.2;
+      group.add(ledL, ledR);
+
+      // Canopy support columns along outer platform edges
+      const colGeo = new THREE.CylinderGeometry(0.28, 0.32, 6.2, 8);
+      for (let kz = -platLen / 2 + 12; kz <= platLen / 2 - 12; kz += 24) {
+        const cL = new THREE.Mesh(colGeo, psdFrameMat);
+        cL.position.set(-8.1, platY + 3.8, kz);
+        const cR = cL.clone();
+        cR.position.x = 8.1;
+        group.add(cL, cR);
+      }
+
+      // Authentic Green-and-White Bengali/English Station Signboards (both platforms + exterior fascia)
+      const signTex = createStationSignTexture(def, this.maxAnisotropy);
+      const boardTex = createArrivalBoardTexture(def, this.maxAnisotropy);
+      this.texturesToDispose.push(signTex, boardTex);
+
+      const signMat = new THREE.MeshStandardMaterial({
+        map: signTex,
+        emissiveMap: signTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveIntensity: 0.22,
+        roughness: 0.35,
+      });
+      const boardMaterial = new THREE.MeshStandardMaterial({
+        map: boardTex,
+        emissiveMap: boardTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveIntensity: 0.75,
+        roughness: 0.25,
+      });
+      this.materialsToDispose.push(signMat, boardMaterial);
+
+      const signGeo = new THREE.BoxGeometry(0.14, 1.45, 5.8);
+      const signA = new THREE.Mesh(signGeo, signMat);
+      signA.position.set(8.35, platY + 3.2, 22);
+      const signB = signA.clone();
+      signB.position.set(8.35, platY + 3.2, -22);
+      const signC = signA.clone();
+      signC.position.set(-8.35, platY + 3.2, 22);
+      group.add(signA, signB, signC);
+
+      // Overhead arrival board facing approaching driver
+      const arrBoardGeo = new THREE.BoxGeometry(3.4, 0.9, 0.16);
+      const arrBoard = new THREE.Mesh(arrBoardGeo, boardMaterial);
+      arrBoard.position.set(TRACK_GAUGE_OFFSET_X, canopyY - 1.2, 34);
+      const arrBoardBack = arrBoard.clone();
+      arrBoardBack.position.set(TRACK_GAUGE_OFFSET_X, canopyY - 1.2, -32);
+      group.add(arrBoard, arrBoardBack);
+
+      // Glowing Stop Target marker right at nose position (local z = +48)
+      const stopMarkerMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+      this.materialsToDispose.push(stopMarkerMat);
+      const stopBeam = new THREE.Mesh(new THREE.BoxGeometry(0.28, 3.2, 0.28), stopMarkerMat);
+      stopBeam.position.set(4.6, platY + 2.2, 48);
+      const stopSign = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.75, 0.16), stopMarkerMat);
+      stopSign.position.set(4.6, platY + 3.6, 48);
+      group.add(stopBeam, stopSign);
+
+      // Platform Screen Doors (PSDs) along right-bound train side (x = +4.1)
+      const psdDoorsLeft: THREE.Mesh[] = [];
+      const psdDoorsRight: THREE.Mesh[] = [];
+      const psdIndicators: THREE.MeshStandardMaterial[] = [];
+
+      const frameTop = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.36, platLen - 6), psdFrameMat);
+      frameTop.position.set(4.15, platY + 2.95, 0);
+      group.add(frameTop);
+      const frameTopL = frameTop.clone();
+      frameTopL.position.x = -4.15;
+      group.add(frameTopL);
+
+      const doorPanelGeo = new THREE.BoxGeometry(0.12, 2.15, 1.35);
+      const fixedGlassGeo = new THREE.BoxGeometry(0.1, 2.15, 4.8);
+      for (let d = 0; d < 12; d++) {
+        const dz = -44 + d * 8.1;
+        const leftLeaf = new THREE.Mesh(doorPanelGeo, psdGlassMat);
+        leftLeaf.position.set(4.15, platY + 1.82, dz - 0.68);
+        leftLeaf.userData.closedZ = dz - 0.68;
+
+        const rightLeaf = new THREE.Mesh(doorPanelGeo, psdGlassMat);
+        rightLeaf.position.set(4.15, platY + 1.82, dz + 0.68);
+        rightLeaf.userData.closedZ = dz + 0.68;
+
+        const fixedGlass = new THREE.Mesh(fixedGlassGeo, psdGlassMat);
+        fixedGlass.position.set(4.15, platY + 1.82, dz + 4.05);
+
+        const indMat = new THREE.MeshStandardMaterial({
+          color: 0xef4444,
+          emissive: 0xef4444,
+          emissiveIntensity: 0.9,
+        });
+        this.materialsToDispose.push(indMat);
+        psdIndicators.push(indMat);
+        const indBar = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 1.4), indMat);
+        indBar.position.set(4.15, platY + 3.02, dz);
+
+        group.add(leftLeaf, rightLeaf, fixedGlass, indBar);
+        psdDoorsLeft.push(leftLeaf);
+        psdDoorsRight.push(rightLeaf);
+      }
+
+      // Animated 3D passengers waiting along the platform (composite head+torso+legs)
+      const passengers: StationRuntime['passengers'] = [];
+      const pCount = def.index === 5 || def.index === 10 || def.index === 15 ? 14 : 9;
+      for (let p = 0; p < pCount; p++) {
+        const pg = new THREE.Group();
+        const shirtMat = new THREE.MeshStandardMaterial({
+          color: passengerShirtColors[(def.index * 3 + p) % passengerShirtColors.length],
+          roughness: 0.78,
+        });
+        this.materialsToDispose.push(shirtMat);
+
+        const legs = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.8, 0.22), pantMat);
+        legs.position.y = 0.4;
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.65, 0.26), shirtMat);
+        torso.position.y = 1.1;
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), skinMat);
+        head.position.y = 1.58;
+        pg.add(legs, torso, head);
+
+        const pz = -42 + (p / Math.max(1, pCount - 1)) * 84 + ((p % 3) - 1) * 1.1;
+        const px = 5.4 + (p % 3) * 0.72;
+        pg.position.set(px, platY + 0.76, pz);
+        pg.rotation.y = -Math.PI / 2;
+        group.add(pg);
+        passengers.push({
+          group: pg,
+          baseLocalX: px,
+          baseLocalZ: pz,
+          side: 1,
+          walkPhase: Math.random() * Math.PI * 2,
+          walkDir: p % 2 === 0 ? -1 : 1,
+        });
+      }
+
+      // 3D Automated Fare Collection (AFC) Smart Card Gates — MRT Pass / Rapid Pass readers
+      const afcReaderMats: THREE.MeshStandardMaterial[] = [];
+      const afcFlaps: THREE.Mesh[] = [];
+      const gateBodyMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.35, metalness: 0.72 });
+      const gateFlapMat = new THREE.MeshStandardMaterial({
+        color: 0xd62828,
+        emissive: 0x7f1d1d,
+        emissiveIntensity: 0.25,
+        transparent: true,
+        opacity: 0.85,
+        roughness: 0.15,
+      });
+      const kioskMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.4, metalness: 0.2 });
+      const adPanelMat = new THREE.MeshStandardMaterial({
+        color: 0x0ea5e9,
+        emissive: 0x0369a1,
+        emissiveIntensity: 0.65,
+        roughness: 0.2,
+      });
+      this.materialsToDispose.push(gateBodyMat, gateFlapMat, kioskMat, adPanelMat);
+
+      const gateGeo = new THREE.BoxGeometry(1.18, 0.96, 0.26);
+      const readerGeo = new THREE.BoxGeometry(0.26, 0.08, 0.24);
+      const flapGeo = new THREE.BoxGeometry(0.06, 0.68, 0.52);
+
+      // Bank of 4 sleek AFC smart card turnstiles on the right-hand concourse edge (visible from platform & cab)
+      for (let g = 0; g < 4; g++) {
+        const gz = -10 + g * 1.15;
+        const gx = 7.7;
+        const pod = new THREE.Mesh(gateGeo, gateBodyMat);
+        pod.position.set(gx, platY + 1.24, gz);
+        group.add(pod);
+
+        const readerMat = new THREE.MeshStandardMaterial({
+          color: 0x10b981,
+          emissive: 0x10b981,
+          emissiveIntensity: 0.45,
+          roughness: 0.2,
+        });
+        this.materialsToDispose.push(readerMat);
+        afcReaderMats.push(readerMat);
+
+        const reader = new THREE.Mesh(readerGeo, readerMat);
+        reader.position.set(gx - 0.34, platY + 1.75, gz);
+        reader.rotation.z = 0.28;
+        group.add(reader);
+
+        if (g < 3) {
+          const flap = new THREE.Mesh(flapGeo, gateFlapMat);
+          flap.position.set(gx - 0.1, platY + 1.28, gz + 0.58);
+          flap.userData.baseZ = gz + 0.58;
+          group.add(flap);
+          afcFlaps.push(flap);
+        }
+      }
+
+      // Station Retail Kiosk & Digital Ad Screen (visual representation of Tycoon station upgrades)
+      const retailKiosk = new THREE.Mesh(new THREE.BoxGeometry(0.95, 2.3, 4.2), kioskMat);
+      retailKiosk.position.set(8.05, platY + 1.9, -28);
+      const adFrame = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.45, 2.9), adPanelMat);
+      adFrame.position.set(8.32, platY + 2.55, 8);
+      group.add(retailKiosk, adFrame);
+
+      group.visible = def.index <= 1;
+      this.scene.add(group);
+      this.stations.push({
+        def,
+        group,
+        psdDoorsLeft,
+        psdDoorsRight,
+        psdIndicators,
+        afcReaderMats,
+        afcFlaps,
+        passengers,
+        boardMaterial,
+        canopyLightMat,
+        stopMarkerMat,
+      });
+    }
+  }
+
+  private buildTrainAndCab(): void {
+    const contactShadowTex = createContactShadowTexture(this.maxAnisotropy);
+    this.texturesToDispose.push(contactShadowTex);
+
+    const bogieMat = new THREE.MeshStandardMaterial({ color: 0x1e2426, roughness: 0.68, metalness: 0.62 });
+    const glassExtMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0b1a22,
+      transparent: true,
+      opacity: 0.62,
+      roughness: 0.08,
+      metalness: 0.45,
+      depthWrite: false,
+    });
+    const doorGlassMat = new THREE.MeshStandardMaterial({
+      color: 0x18303b,
+      emissive: 0xffe4ad,
+      emissiveIntensity: 0.14,
+      roughness: 0.15,
+      metalness: 0.7,
+    });
+    const ledRedMat = new THREE.MeshBasicMaterial({ color: 0xff2e2e });
+    const metalDark = new THREE.MeshStandardMaterial({ color: 0x262e30, roughness: 0.45, metalness: 0.75 });
+    const wiperMat = new THREE.MeshStandardMaterial({ color: 0x111516, roughness: 0.5, metalness: 0.6 });
+    const mirrorMat = new THREE.MeshStandardMaterial({ color: 0xd0e2ea, roughness: 0.06, metalness: 0.96 });
+    const shadowMat = new THREE.MeshBasicMaterial({
+      map: contactShadowTex,
+      transparent: true,
+      opacity: 0.5,
+      depthWrite: false,
+    });
+
+    this.materialsToDispose.push(
+      bogieMat,
+      glassExtMat,
+      doorGlassMat,
+      ledRedMat,
+      metalDark,
+      wiperMat,
+      mirrorMat,
+      shadowMat
+    );
+
+    // Aerodynamic beveled nose profile for lead & tail cars
+    const noseShape = new THREE.Shape();
+    noseShape.moveTo(-1.42, 0.0);
+    noseShape.lineTo(1.42, 0.0);
+    noseShape.lineTo(1.42, 2.3);
+    noseShape.quadraticCurveTo(1.36, 3.05, 0.98, 3.22);
+    noseShape.lineTo(-0.98, 3.22);
+    noseShape.quadraticCurveTo(-1.36, 3.05, -1.42, 2.3);
+    noseShape.closePath();
+
+    const noseGeo = new THREE.ExtrudeGeometry(noseShape, {
+      depth: 1.8,
+      bevelEnabled: true,
+      bevelThickness: 0.35,
+      bevelSize: 0.08,
+      bevelSegments: 3,
+    });
+
+    for (let i = 0; i < TRAIN_CAR_COUNT; i++) {
+      const car = new THREE.Group();
+      const isLead = i === 0;
+      const isTail = i === TRAIN_CAR_COUNT - 1;
+
+      // Contact shadow grounding plane
+      const shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(3.4, CAR_LENGTH_M + 1.0), shadowMat);
+      shadowPlane.rotation.x = -Math.PI / 2;
+      shadowPlane.position.y = 0.08;
+      car.add(shadowPlane);
+
+      // Undercarriage & dual bogies with rotating wheelsets
+      const chassis = new THREE.Mesh(new THREE.BoxGeometry(2.76, 0.65, CAR_LENGTH_M - 0.3), bogieMat);
+      chassis.position.y = 0.78;
+      car.add(chassis);
+
+      const wheels: THREE.Object3D[] = [];
+      [-6.2, 6.2].forEach((bz) => {
+        const bogie = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.45, 2.8), bogieMat);
+        bogie.position.set(0, 0.46, bz);
+        car.add(bogie);
+        [-0.95, 0.95].forEach((wz) => {
+          const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.14, 14), metalDark);
+          wheel.rotation.z = Math.PI / 2;
+          wheel.position.set(0.86, 0.42, bz + wz);
+          const wheelL = wheel.clone();
+          wheelL.position.x = -0.86;
+          car.add(wheel, wheelL);
+          wheels.push(wheel, wheelL);
+        });
+      });
+
+      // Main brushed stainless car body
+      const bodyLen = isLead || isTail ? CAR_LENGTH_M - 1.9 : CAR_LENGTH_M;
+      const bodyOffsetZ = isLead ? -0.95 : isTail ? 0.95 : 0;
+      const body = new THREE.Mesh(new THREE.BoxGeometry(2.94, 3.12, bodyLen), this.bodyMat);
+      body.position.set(0, 2.58, bodyOffsetZ);
+      body.castShadow = !this.isSoftwareGl;
+      body.receiveShadow = true;
+      car.add(body);
+
+      // Roof shell + rooftop HVAC pods
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.38, bodyLen + 0.1), this.roofMat);
+      roof.position.set(0, 4.24, bodyOffsetZ);
+      car.add(roof);
+
+      [-4.2, 3.6].forEach((az) => {
+        const hvac = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.36, 2.85), metalDark);
+        hvac.position.set(0, 4.55, az + bodyOffsetZ * 0.3);
+        car.add(hvac);
+      });
+
+      // Authentic green & vermilion red MRT Line-6 liveries
+      const greenBandGeo = new THREE.BoxGeometry(2.99, 0.48, bodyLen + 0.05);
+      const greenBand = new THREE.Mesh(greenBandGeo, this.primaryStripeMat);
+      greenBand.position.set(0, 2.02, bodyOffsetZ);
+      car.add(greenBand);
+
+      const redStripeGeo = new THREE.BoxGeometry(3.0, 0.18, bodyLen + 0.08);
+      const redStripe = new THREE.Mesh(redStripeGeo, this.accentStripeMat);
+      redStripe.position.set(0, 1.62, bodyOffsetZ);
+      car.add(redStripe);
+
+      // Upper green hairline above windows
+      const topGreen = new THREE.Mesh(new THREE.BoxGeometry(2.98, 0.18, bodyLen + 0.04), this.primaryStripeMat);
+      topGreen.position.set(0, 3.82, bodyOffsetZ);
+      car.add(topGreen);
+
+      // Side passenger windows
+      const winGeo = new THREE.BoxGeometry(0.06, 1.05, 1.78);
+      for (let wz = -6.8; wz <= 6.8; wz += 4.5) {
+        const wR = new THREE.Mesh(winGeo, this.windowEmissiveMat);
+        wR.position.set(1.48, 2.95, wz + bodyOffsetZ * 0.4);
+        const wL = wR.clone();
+        wL.position.x = -1.48;
+        car.add(wR, wL);
+      }
+
+      // Sliding double doors (3 pairs per car, synchronized with station PSDs)
+      const doorsLeft: THREE.Mesh[] = [];
+      const doorsRight: THREE.Mesh[] = [];
+      const dGeo = new THREE.BoxGeometry(0.08, 2.15, 0.68);
+      [-4.6, 0, 4.6].forEach((dz) => {
+        const dlR = new THREE.Mesh(dGeo, doorGlassMat);
+        dlR.position.set(1.48, 2.28, dz - 0.36 + bodyOffsetZ * 0.25);
+        dlR.userData.closedZ = dlR.position.z;
+        const drR = new THREE.Mesh(dGeo, doorGlassMat);
+        drR.position.set(1.48, 2.28, dz + 0.36 + bodyOffsetZ * 0.25);
+        drR.userData.closedZ = drR.position.z;
+        car.add(dlR, drR);
+        doorsLeft.push(dlR);
+        doorsRight.push(drR);
+      });
+
+      // Accordion rubber gangway connector between cars
+      if (i < TRAIN_CAR_COUNT - 1) {
+        const gangway = new THREE.Mesh(new THREE.BoxGeometry(2.15, 2.65, CAR_GAP_M + 0.25), metalDark);
+        gangway.position.set(0, 2.48, -CAR_LENGTH_M / 2 - CAR_GAP_M * 0.4);
+        car.add(gangway);
+      }
+
+      // Pantograph assembly on car 1 and car 4
+      if (i === 1) {
+        const pGroup = new THREE.Group();
+        pGroup.position.set(0, 4.42, 0);
+        const base = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.14, 1.5), metalDark);
+        const lowerArm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.25, 0.1), metalDark);
+        lowerArm.position.set(0, 0.58, -0.3);
+        lowerArm.rotation.x = 0.55;
+        const upperArm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.25, 0.08), metalDark);
+        upperArm.position.set(0, 1.48, -0.2);
+        upperArm.rotation.x = -0.58;
+        const collector = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.08, 0.24), metalDark);
+        collector.position.set(0, 1.98, 0.1);
+        pGroup.add(base, lowerArm, upperArm, collector);
+        car.add(pGroup);
+        this.pantographArm = pGroup;
+      }
+
+      // Aerodynamic Lead Cab Nose, Headlights, Volumetric Beams, Exterior Wipers, Mirrors
+      if (isLead) {
+        const nose = new THREE.Mesh(noseGeo, this.cabFrameMat);
+        nose.position.set(0, 1.02, CAR_LENGTH_M / 2 - 2.05);
+        car.add(nose);
+        this.leadNoseMesh = nose;
+
+        // Front panoramic windshield
+        const ws = new THREE.Mesh(new THREE.BoxGeometry(2.58, 1.38, 0.12), glassExtMat);
+        ws.position.set(0, 3.05, CAR_LENGTH_M / 2 + 0.05);
+        ws.rotation.x = -0.18;
+        car.add(ws);
+        this.leadWindshieldMesh = ws;
+
+        // Front green/red nose stripes
+        const noseRed = new THREE.Mesh(new THREE.BoxGeometry(2.94, 0.22, 0.28), this.accentStripeMat);
+        noseRed.position.set(0, 1.68, CAR_LENGTH_M / 2 + 0.02);
+        const noseGreen = new THREE.Mesh(new THREE.BoxGeometry(2.94, 0.34, 0.24), this.primaryStripeMat);
+        noseGreen.position.set(0, 2.05, CAR_LENGTH_M / 2 + 0.02);
+        car.add(noseRed, noseGreen);
+
+        // Dual LED headlights + volumetric light cones
+        [-0.95, 0.95].forEach((hx) => {
+          const lens = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.24, 0.14), this.headlightLensMat);
+          lens.position.set(hx, 1.72, CAR_LENGTH_M / 2 + 0.18);
+          car.add(lens);
+
+          const coneGeo = new THREE.ConeGeometry(4.2, 34, 16, 1, true);
+          coneGeo.rotateX(Math.PI / 2);
+          coneGeo.translate(0, -1.2, 17);
+          const cone = new THREE.Mesh(coneGeo, this.headlightBeamMat);
+          cone.position.set(hx, 1.72, CAR_LENGTH_M / 2 + 0.2);
+          cone.renderOrder = 3;
+          car.add(cone);
+          this.headlightCones.push(cone);
+          this.geometriesToDispose.push(coneGeo);
+        });
+
+        // Real headlight SpotLight casting glow onto tracks & PSDs at night
+        this.headlightSpot = new THREE.SpotLight(0xfff1cc, 18, 95, Math.PI / 6.2, 0.55, 1.4);
+        this.headlightSpot.position.set(0, 2.2, CAR_LENGTH_M / 2 + 0.3);
+        this.headlightSpot.target.position.set(0, 0.3, CAR_LENGTH_M / 2 + 38);
+        car.add(this.headlightSpot, this.headlightSpot.target);
+
+        // Exterior dual windshield wipers
+        this.wiperExtLeft = new THREE.Group();
+        this.wiperExtLeft.position.set(-0.55, 2.45, CAR_LENGTH_M / 2 + 0.16);
+        const wblL = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.98, 0.05), wiperMat);
+        wblL.position.y = 0.45;
+        this.wiperExtLeft.add(wblL);
+
+        this.wiperExtRight = new THREE.Group();
+        this.wiperExtRight.position.set(0.55, 2.45, CAR_LENGTH_M / 2 + 0.16);
+        const wblR = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.98, 0.05), wiperMat);
+        wblR.position.y = 0.45;
+        this.wiperExtRight.add(wblR);
+        car.add(this.wiperExtLeft, this.wiperExtRight);
+
+        // Side mirrors (left & right)
+        [-1.62, 1.62].forEach((mx) => {
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.08, 0.08), metalDark);
+          arm.position.set(mx, 3.05, CAR_LENGTH_M / 2 - 0.55);
+          const housing = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.52, 0.24), this.cabFrameMat);
+          housing.position.set(mx + Math.sign(mx) * 0.12, 2.95, CAR_LENGTH_M / 2 - 0.55);
+          const glass = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.46), mirrorMat);
+          glass.position.set(housing.position.x, 2.95, CAR_LENGTH_M / 2 - 0.68);
+          glass.rotation.y = Math.PI;
+          car.add(arm, housing, glass);
+        });
+
+        // Build detailed interactive 3D Driver Cab Interior
+        this.buildCabInterior(car, wiperMat, metalDark, mirrorMat);
+      }
+
+      // Tail red marker lights
+      if (isTail) {
+        const tailNose = new THREE.Mesh(noseGeo, this.cabFrameMat);
+        tailNose.rotation.y = Math.PI;
+        tailNose.position.set(0, 1.02, -CAR_LENGTH_M / 2 + 2.05);
+        car.add(tailNose);
+        [-0.95, 0.95].forEach((hx) => {
+          const tl = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.24, 0.14), ledRedMat);
+          tl.position.set(hx, 1.72, -CAR_LENGTH_M / 2 - 0.18);
+          car.add(tl);
+        });
+      }
+
+      this.scene.add(car);
+      this.trainCars.push({ group: car, doorsLeft, doorsRight, wheels });
+    }
+    this.geometriesToDispose.push(noseGeo);
+  }
+
+  private buildCabInterior(
+    leadCar: THREE.Group,
+    wiperMat: THREE.Material,
+    metalDark: THREE.Material,
+    mirrorMat: THREE.Material
+  ): void {
+    const cab = new THREE.Group();
+    const cabZ = CAR_LENGTH_M / 2 - 1.15;
+    cab.position.set(0, 1.2, cabZ);
+
+    const dashMat = new THREE.MeshStandardMaterial({ color: 0x0b1f1a, roughness: 0.55, metalness: 0.22 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x164236, roughness: 0.42, metalness: 0.35 });
+    const ebMat = new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      emissive: 0x7f1d1d,
+      emissiveIntensity: 0.35,
+      roughness: 0.28,
+    });
+    const knobMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.3, metalness: 0.4 });
+    this.materialsToDispose.push(dashMat, trimMat, ebMat, knobMat);
+
+    // Wide slanted instrument desk
+    const desk = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.62, 1.1), dashMat);
+    desk.position.set(0, 0.72, 0.45);
+    cab.add(desk);
+
+    const deskTop = new THREE.Mesh(new THREE.BoxGeometry(2.72, 0.08, 0.85), trimMat);
+    deskTop.position.set(0, 1.05, 0.55);
+    deskTop.rotation.x = 0.22;
+    cab.add(deskTop);
+
+    // Glowing Digital Instrument Cluster (live CanvasTexture)
+    this.cabCluster = new CabClusterCanvas(this.maxAnisotropy);
+    this.texturesToDispose.push(this.cabCluster.texture);
+    const screenMat = new THREE.MeshBasicMaterial({ map: this.cabCluster.texture });
+    this.materialsToDispose.push(screenMat);
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.46), screenMat);
+    screen.position.set(0.0, 1.24, 0.52);
+    screen.rotation.x = -0.35;
+    screen.rotation.y = Math.PI;
+    cab.add(screen);
+
+    // Physical-style 3D Master Controller Throttle/Brake Lever (left side)
+    this.cabLeverPivot = new THREE.Group();
+    this.cabLeverPivot.position.set(-0.62, 1.06, 0.32);
+    const slotBase = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 0.42), metalDark);
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.34, 8), metalDark);
+    shaft.position.y = 0.17;
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.22, 10), knobMat);
+    handle.rotation.z = Math.PI / 2;
+    handle.position.y = 0.34;
+    this.cabLeverPivot.add(shaft, handle);
+    const slotBaseWrap = slotBase.clone();
+    slotBaseWrap.position.set(-0.62, 1.07, 0.32);
+    cab.add(slotBaseWrap, this.cabLeverPivot);
+
+    // Direction reverser switch
+    this.cabDirLever = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.18, 0.06), trimMat);
+    this.cabDirLever.position.set(-0.92, 1.13, 0.34);
+    cab.add(this.cabDirLever);
+
+    // Big red Emergency Brake mushroom button
+    this.cabEBrakeBtn = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.09, 0.07, 16), ebMat);
+    this.cabEBrakeBtn.position.set(0.68, 1.08, 0.32);
+    cab.add(this.cabEBrakeBtn);
+
+    // Cab A-pillars & brow framing panoramic windshield
+    const pillarL = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.65, 0.22), dashMat);
+    pillarL.position.set(-1.32, 1.85, 0.85);
+    const pillarR = pillarL.clone();
+    pillarR.position.x = 1.32;
+    const brow = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.22, 0.38), dashMat);
+    brow.position.set(0, 2.58, 0.82);
+    cab.add(pillarL, pillarR, brow);
+
+    // Interior working dual windshield wipers visible from driver seat!
+    this.wiperLeft = new THREE.Group();
+    this.wiperLeft.position.set(-0.55, 1.28, 1.02);
+    const inBladeL = new THREE.Mesh(new THREE.BoxGeometry(0.04, 1.05, 0.04), wiperMat);
+    inBladeL.position.y = 0.52;
+    this.wiperLeft.add(inBladeL);
+
+    this.wiperRight = new THREE.Group();
+    this.wiperRight.position.set(0.55, 1.28, 1.02);
+    const inBladeR = new THREE.Mesh(new THREE.BoxGeometry(0.04, 1.05, 0.04), wiperMat);
+    inBladeR.position.y = 0.52;
+    this.wiperRight.add(inBladeR);
+    cab.add(this.wiperLeft, this.wiperRight);
+
+    // Rearview/side interior monitors
+    [-1.12, 1.12].forEach((mx) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.04), mirrorMat);
+      m.position.set(mx, 2.28, 0.72);
+      m.rotation.y = Math.PI + Math.sign(mx) * 0.22;
+      cab.add(m);
+    });
+
+    this.cabInteriorGroup = cab;
+    leadCar.add(cab);
+  }
+
+  private buildOncomingTrainAndSignals(): void {
+    // 1. Opposite-bound 6-car MRT Line-6 sister train running northward on left track
+    const oncBodyMat = new THREE.MeshPhysicalMaterial({
+      color: 0xd6dee0,
+      metalness: 0.72,
+      roughness: 0.28,
+      clearcoat: 0.5,
+    });
+    const oncGreenMat = new THREE.MeshStandardMaterial({ color: 0x008c45, roughness: 0.35, metalness: 0.2 });
+    const oncRedMat = new THREE.MeshStandardMaterial({ color: 0xd62828, roughness: 0.35, metalness: 0.2 });
+    const oncRoofMat = new THREE.MeshStandardMaterial({ color: 0x5b676b, roughness: 0.5, metalness: 0.4 });
+    const oncDarkMat = new THREE.MeshStandardMaterial({ color: 0x1d2528, roughness: 0.65, metalness: 0.5 });
+    const oncWinMat = new THREE.MeshStandardMaterial({
+      color: 0x1a2c35,
+      emissive: 0xffe9be,
+      emissiveIntensity: 0.45,
+      roughness: 0.14,
+      metalness: 0.65,
+    });
+    const oncHeadlightMat = new THREE.MeshBasicMaterial({ color: 0xfff8dc });
+    this.materialsToDispose.push(oncBodyMat, oncGreenMat, oncRedMat, oncRoofMat, oncDarkMat, oncWinMat, oncHeadlightMat);
+
+    const bodyGeo = new THREE.BoxGeometry(2.92, 3.08, CAR_LENGTH_M - 0.15);
+    const roofGeo = new THREE.BoxGeometry(2.72, 0.36, CAR_LENGTH_M);
+    const greenGeo = new THREE.BoxGeometry(2.97, 0.46, CAR_LENGTH_M);
+    const redGeo = new THREE.BoxGeometry(2.98, 0.16, CAR_LENGTH_M);
+    const winGeo = new THREE.BoxGeometry(0.06, 1.0, 1.75);
+    const chassisGeo = new THREE.BoxGeometry(2.72, 0.65, CAR_LENGTH_M - 0.4);
+    const hlGeo = new THREE.BoxGeometry(0.45, 0.25, 0.14);
+    this.geometriesToDispose.push(bodyGeo, roofGeo, greenGeo, redGeo, winGeo, chassisGeo, hlGeo);
+
+    for (let i = 0; i < TRAIN_CAR_COUNT; i++) {
+      const car = new THREE.Group();
+      const ch = new THREE.Mesh(chassisGeo, oncDarkMat);
+      ch.position.y = 0.78;
+      const body = new THREE.Mesh(bodyGeo, oncBodyMat);
+      body.position.y = 2.55;
+      const roof = new THREE.Mesh(roofGeo, oncRoofMat);
+      roof.position.y = 4.22;
+      const gBand = new THREE.Mesh(greenGeo, oncGreenMat);
+      gBand.position.y = 2.02;
+      const rBand = new THREE.Mesh(redGeo, oncRedMat);
+      rBand.position.y = 1.62;
+      car.add(ch, body, roof, gBand, rBand);
+
+      for (let wz = -6.8; wz <= 6.8; wz += 4.5) {
+        const wR = new THREE.Mesh(winGeo, oncWinMat);
+        wR.position.set(1.47, 2.95, wz);
+        const wL = wR.clone();
+        wL.position.x = -1.47;
+        car.add(wR, wL);
+      }
+
+      if (i === 0) {
+        [-0.9, 0.9].forEach((hx) => {
+          const hl = new THREE.Mesh(hlGeo, oncHeadlightMat);
+          hl.position.set(hx, 1.72, -CAR_LENGTH_M / 2 - 0.08);
+          car.add(hl);
+        });
+      }
+      this.scene.add(car);
+      this.oncomingCars.push(car);
+    }
+
+    // 2. Live 3-Aspect LED Block Signals approaching each station along the viaduct
+    const postGeo = new THREE.CylinderGeometry(0.09, 0.11, 4.4, 8);
+    const boxGeo = new THREE.BoxGeometry(0.46, 1.25, 0.28);
+    const lensGeo = new THREE.CircleGeometry(0.14, 12);
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x2c3437, roughness: 0.5, metalness: 0.7 });
+    this.geometriesToDispose.push(postGeo, boxGeo, lensGeo);
+    this.materialsToDispose.push(postMat);
+
+    for (let i = 1; i < STATIONS.length; i++) {
+      const sz = STATIONS[i].distanceM - 240;
+      const cx = getTrackCenterX(sz);
+      const yaw = getTrackYaw(sz);
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+
+      const sg = new THREE.Group();
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.y = 2.2;
+      const head = new THREE.Mesh(boxGeo, postMat);
+      head.position.set(0, 4.2, 0);
+
+      const green = new THREE.MeshBasicMaterial({ color: 0x10b981 });
+      const yellow = new THREE.MeshBasicMaterial({ color: 0x29230b });
+      const red = new THREE.MeshBasicMaterial({ color: 0x290d0d });
+      this.materialsToDispose.push(green, yellow, red);
+
+      const redL = new THREE.Mesh(lensGeo, red);
+      redL.position.set(0, 4.55, -0.15);
+      redL.rotation.y = Math.PI;
+      const yelL = new THREE.Mesh(lensGeo, yellow);
+      yelL.position.set(0, 4.2, -0.15);
+      yelL.rotation.y = Math.PI;
+      const grnL = new THREE.Mesh(lensGeo, green);
+      grnL.position.set(0, 3.85, -0.15);
+      grnL.rotation.y = Math.PI;
+
+      sg.add(post, head, redL, yelL, grnL);
+      sg.position.set(cx + 4.05 * cos, VIADUCT_HEIGHT_M, sz - 4.05 * sin);
+      sg.rotation.y = yaw;
+      this.scene.add(sg);
+      this.blockSignals.push({ z: sz, green, yellow, red });
+    }
+  }
+
+  private updateOncomingAndSignals(dt: number): void {
+    // Move opposite-bound train northward along left track (-TRACK_GAUGE_OFFSET_X)
+    const oncSpeed = this.screen === 'menu' ? 0 : 21.5;
+    this.oncomingZ -= oncSpeed * dt;
+
+    if (this.oncomingZ < this.zMeters - 460) {
+      this.oncomingZ = this.zMeters + 560 + Math.random() * 260;
+      this.oncomingWhooshPlayed = false;
+    }
+
+    const relZ = this.oncomingZ - this.zMeters;
+    const isNearPlayer = Math.abs(relZ) < 520;
+    if (isNearPlayer && !this.oncomingWhooshPlayed && relZ < 28 && relZ > -8 && Math.abs(this.speedMs) > 2 && this.screen === 'playing') {
+      this.oncomingWhooshPlayed = true;
+      this.audio.playPassByWhoosh();
+    }
+
+    for (let i = 0; i < this.oncomingCars.length; i++) {
+      const car = this.oncomingCars[i];
+      car.visible = isNearPlayer && this.oncomingZ > 0 && this.oncomingZ < TOTAL_LINE_LENGTH_M + 200;
+      if (!car.visible) continue;
+      const carZ = this.oncomingZ + CAR_LENGTH_M / 2 + i * (CAR_LENGTH_M + CAR_GAP_M);
+      const cx = getTrackCenterX(carZ);
+      const yaw = getTrackYaw(carZ);
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+      car.position.set(
+        cx - TRACK_GAUGE_OFFSET_X * cos,
+        VIADUCT_HEIGHT_M + 0.16,
+        carZ + TRACK_GAUGE_OFFSET_X * sin
+      );
+      car.rotation.set(0, yaw, 0);
+    }
+
+    // Update 3-aspect block signal LEDs dynamically as player approaches
+    for (const sig of this.blockSignals) {
+      const dist = sig.z - this.zMeters;
+      if (dist > 0 && dist < 320) {
+        sig.green.color.setHex(0x0b261b);
+        sig.yellow.color.setHex(0xfbbf24);
+        sig.red.color.setHex(0x290d0d);
+      } else if (dist <= 0 && dist > -60) {
+        sig.green.color.setHex(0x0b261b);
+        sig.yellow.color.setHex(0x29230b);
+        sig.red.color.setHex(0xef4444);
+      } else {
+        sig.green.color.setHex(0x10b981);
+        sig.yellow.color.setHex(0x29230b);
+        sig.red.color.setHex(0x290d0d);
+      }
+    }
+  }
+
+  private buildWeatherAndSparks(): void {
+    // Animated pantograph electric sparks
+    this.sparkGroup = new THREE.Group();
+    const sparkCount = 28;
+    const spPos = new Float32Array(sparkCount * 3);
+    const spGeo = new THREE.BufferGeometry();
+    spGeo.setAttribute('position', new THREE.BufferAttribute(spPos, 3));
+    const spMat = new THREE.PointsMaterial({
+      color: 0x67e8f9,
+      size: 0.42,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.sparkPoints = new THREE.Points(spGeo, spMat);
+    this.sparkPoints.frustumCulled = false;
+    this.sparkLight = new THREE.PointLight(0x7dd3fc, 0, 14, 2);
+    this.sparkGroup.add(this.sparkPoints, this.sparkLight);
+    this.scene.add(this.sparkGroup);
+    this.geometriesToDispose.push(spGeo);
+    this.materialsToDispose.push(spMat);
+
+    // 3D Monsoon Raindrop streaks
+    const rainCount = 520;
+    this.rainPositions = new Float32Array(rainCount * 2 * 3);
+    for (let i = 0; i < rainCount; i++) {
+      const rx = (Math.random() - 0.5) * 90;
+      const ry = Math.random() * 44;
+      const rz = (Math.random() - 0.5) * 110;
+      const base = i * 6;
+      this.rainPositions[base] = rx;
+      this.rainPositions[base + 1] = ry;
+      this.rainPositions[base + 2] = rz;
+      this.rainPositions[base + 3] = rx - 0.16;
+      this.rainPositions[base + 4] = ry - 1.6;
+      this.rainPositions[base + 5] = rz - 0.35;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    const rainMat = new THREE.LineBasicMaterial({
+      color: 0xc2d8e8,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainGeo, rainMat);
+    this.rainLines.visible = false;
+    this.rainLines.frustumCulled = false;
+    this.scene.add(this.rainLines);
+    this.geometriesToDispose.push(rainGeo);
+    this.materialsToDispose.push(rainMat);
+  }
+
+  private updateCorridorGeometry(centerZ: number, force = false): void {
+    const snappedZ = Math.floor(centerZ / VIADUCT_SEG_LEN) * VIADUCT_SEG_LEN;
+    if (!force && snappedZ === this.lastCorridorSnapZ) return;
+    this.lastCorridorSnapZ = snappedZ;
+
+    // Update ground & sky dome position
+    this.groundPlane.position.set(getTrackCenterX(centerZ), 0, centerZ);
+    this.skyDome.position.set(getTrackCenterX(centerZ), 0, centerZ);
+
+    // 1. Viaduct deck, parapets, steel rails, third rail, road, catenary wires
+    for (let i = 0; i < VIADUCT_COUNT; i++) {
+      const z = snappedZ - CORRIDOR_HALF_SPAN + i * VIADUCT_SEG_LEN;
+      const cx = getTrackCenterX(z);
+      const yaw = getTrackYaw(z);
+
+      // Deck
+      _dummy.position.set(cx, VIADUCT_HEIGHT_M - 0.78, z);
+      _dummy.rotation.set(0, yaw, 0);
+      _dummy.scale.set(1, 1, 1);
+      _dummy.updateMatrix();
+      this.viaductSpans.setMatrixAt(i, _dummy.matrix);
+
+      // Road directly beneath viaduct
+      _dummy.position.set(cx, 0.04, z);
+      _dummy.updateMatrix();
+      this.roadMesh.setMatrixAt(i, _dummy.matrix);
+
+      // Left / Right parapets
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+      _dummy.position.set(cx - 4.58 * cos, VIADUCT_HEIGHT_M + 0.58, z + 4.58 * sin);
+      _dummy.updateMatrix();
+      this.parapetLeft.setMatrixAt(i, _dummy.matrix);
+      _dummy.position.set(cx + 4.58 * cos, VIADUCT_HEIGHT_M + 0.58, z - 4.58 * sin);
+      _dummy.updateMatrix();
+      this.parapetRight.setMatrixAt(i, _dummy.matrix);
+
+      // Standard gauge (1.435m) rails for both tracks
+      const rOffs = [
+        -TRACK_GAUGE_OFFSET_X - 0.72,
+        -TRACK_GAUGE_OFFSET_X + 0.72,
+        TRACK_GAUGE_OFFSET_X - 0.72,
+        TRACK_GAUGE_OFFSET_X + 0.72,
+      ];
+      const railMeshes = [this.railLeftA, this.railLeftB, this.railRightA, this.railRightB];
+      for (let r = 0; r < 4; r++) {
+        _dummy.position.set(cx + rOffs[r] * cos, VIADUCT_HEIGHT_M + 0.12, z - rOffs[r] * sin);
+        _dummy.updateMatrix();
+        railMeshes[r].setMatrixAt(i, _dummy.matrix);
+      }
+
+      // Third rail power beams
+      _dummy.position.set(cx - 3.35 * cos, VIADUCT_HEIGHT_M + 0.2, z + 3.35 * sin);
+      _dummy.updateMatrix();
+      this.thirdRailL.setMatrixAt(i, _dummy.matrix);
+      _dummy.position.set(cx + 3.35 * cos, VIADUCT_HEIGHT_M + 0.2, z - 3.35 * sin);
+      _dummy.updateMatrix();
+      this.thirdRailR.setMatrixAt(i, _dummy.matrix);
+
+      // Overhead catenary wires (y = VIADUCT_HEIGHT_M + 6.42)
+      _dummy.position.set(cx - TRACK_GAUGE_OFFSET_X * cos, VIADUCT_HEIGHT_M + 6.42, z + TRACK_GAUGE_OFFSET_X * sin);
+      _dummy.updateMatrix();
+      this.catenaryWires.setMatrixAt(i * 2, _dummy.matrix);
+      _dummy.position.set(cx + TRACK_GAUGE_OFFSET_X * cos, VIADUCT_HEIGHT_M + 6.42, z - TRACK_GAUGE_OFFSET_X * sin);
+      _dummy.updateMatrix();
+      this.catenaryWires.setMatrixAt(i * 2 + 1, _dummy.matrix);
+    }
+
+    [
+      this.viaductSpans,
+      this.roadMesh,
+      this.parapetLeft,
+      this.parapetRight,
+      this.railLeftA,
+      this.railLeftB,
+      this.railRightA,
+      this.railRightB,
+      this.thirdRailL,
+      this.thirdRailR,
+      this.catenaryWires,
+    ].forEach((m) => {
+      m.instanceMatrix.needsUpdate = true;
+    });
+
+    // 2. Viaduct support pillars & caps
+    const pSnap = Math.floor(centerZ / PILLAR_SPACING) * PILLAR_SPACING;
+    for (let i = 0; i < PILLAR_COUNT; i++) {
+      const z = pSnap - Math.floor(PILLAR_COUNT / 2) * PILLAR_SPACING + i * PILLAR_SPACING;
+      const cx = getTrackCenterX(z);
+      const yaw = getTrackYaw(z);
+      _dummy.position.set(cx, (VIADUCT_HEIGHT_M - 1.1) / 2, z);
+      _dummy.rotation.set(0, yaw, 0);
+      _dummy.scale.set(1, 1, 1);
+      _dummy.updateMatrix();
+      this.pillars.setMatrixAt(i, _dummy.matrix);
+
+      _dummy.position.set(cx, VIADUCT_HEIGHT_M - 1.9, z);
+      _dummy.updateMatrix();
+      this.pillarCaps.setMatrixAt(i, _dummy.matrix);
+    }
+    this.pillars.instanceMatrix.needsUpdate = true;
+    this.pillarCaps.instanceMatrix.needsUpdate = true;
+
+    // 3. Catenary masts, cross arms, and street lamps
+    const mSnap = Math.floor(centerZ / MAST_SPACING) * MAST_SPACING;
+    for (let i = 0; i < MAST_COUNT; i++) {
+      const z = mSnap - Math.floor(MAST_COUNT / 2) * MAST_SPACING + i * MAST_SPACING;
+      const cx = getTrackCenterX(z);
+      const yaw = getTrackYaw(z);
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+
+      _dummy.rotation.set(0, yaw, 0);
+      _dummy.scale.set(1, 1, 1);
+      _dummy.position.set(cx - 4.7 * cos, VIADUCT_HEIGHT_M + 3.6, z + 4.7 * sin);
+      _dummy.updateMatrix();
+      this.catenaryMasts.setMatrixAt(i * 2, _dummy.matrix);
+      _dummy.position.set(cx + 4.7 * cos, VIADUCT_HEIGHT_M + 3.6, z - 4.7 * sin);
+      _dummy.updateMatrix();
+      this.catenaryMasts.setMatrixAt(i * 2 + 1, _dummy.matrix);
+
+      _dummy.position.set(cx, VIADUCT_HEIGHT_M + 6.55, z);
+      _dummy.updateMatrix();
+      this.catenaryArms.setMatrixAt(i, _dummy.matrix);
+
+      // Street lamps flanking the boulevard below
+      _dummy.position.set(cx - 11.4 * cos, 3.5, z + 11.4 * sin);
+      _dummy.updateMatrix();
+      this.streetLamps.setMatrixAt(i * 2, _dummy.matrix);
+      _dummy.position.set(cx + 11.4 * cos, 3.5, z - 11.4 * sin);
+      _dummy.updateMatrix();
+      this.streetLamps.setMatrixAt(i * 2 + 1, _dummy.matrix);
+    }
+    this.catenaryMasts.instanceMatrix.needsUpdate = true;
+    this.catenaryArms.instanceMatrix.needsUpdate = true;
+    this.streetLamps.instanceMatrix.needsUpdate = true;
+
+    // 4. Deterministic Multi-Layer Dhaka Cityscape Buildings & Rooftop Water Tanks
+    const bPalette = [0xe8dcc8, 0xd9d2c5, 0xceb8a5, 0xc9d6d3, 0xbecad4, 0xd4b59e, 0xe4dfd3, 0x99b1a9];
+    const bSpacing = 18;
+    const bRowStart = Math.floor((centerZ - 420) / bSpacing);
+    let bIdx = 0;
+    for (let r = 0; r < 45 && bIdx < 180; r++) {
+      const rowId = bRowStart + r;
+      const z = rowId * bSpacing;
+      const cx = getTrackCenterX(z);
+      const yaw = getTrackYaw(z);
+
+      // Keep clear of station canopies
+      const nearStation = STATIONS.some((s) => Math.abs(z - (s.distanceM - 48)) < 85);
+      for (const side of [-1, 1]) {
+        for (const layer of [0, 1]) {
+          if (bIdx >= 180) break;
+          const seed = Math.abs(Math.sin(rowId * 12.9898 + side * 78.233 + layer * 41.31) * 43758.5453) % 1;
+          const seed2 = Math.abs(Math.sin(rowId * 31.123 + side * 19.7 + layer * 97.1) * 19453.21) % 1;
+
+          const minOffset = nearStation ? 34 : 23;
+          const xDist = minOffset + layer * 24 + seed * 14;
+          const width = 10 + seed2 * 11;
+          const depth = 11 + seed * 9;
+          // Higher skyline towers around Karwan Bazar & Motijheel!
+          const districtBoost = z > 13000 ? 1.55 : z > 8000 ? 1.25 : 0.92;
+          const height = (14 + seed * 28 + layer * 8) * districtBoost;
+
+          _dummy.position.set(cx + side * xDist, 0, z + (seed2 - 0.5) * 6);
+          _dummy.rotation.set(0, yaw + (seed - 0.5) * 0.08, 0);
+          _dummy.scale.set(width, height, depth);
+          _dummy.updateMatrix();
+          this.buildings.setMatrixAt(bIdx, _dummy.matrix);
+
+          // Rooftop Dhaka water tank perched on top
+          _dummy.position.set(
+            cx + side * xDist + (seed - 0.5) * 2.5,
+            height,
+            z + (seed2 - 0.5) * 3.5
+          );
+          _dummy.scale.set(0.9 + seed2 * 0.4, 0.9 + seed * 0.35, 0.9 + seed2 * 0.4);
+          _dummy.updateMatrix();
+          this.waterTanks.setMatrixAt(bIdx, _dummy.matrix);
+
+          _color.setHex(bPalette[Math.floor(seed * bPalette.length) % bPalette.length]);
+          this.buildings.setColorAt(bIdx, _color);
+          bIdx++;
+        }
+      }
+    }
+    this.buildings.instanceMatrix.needsUpdate = true;
+    this.waterTanks.instanceMatrix.needsUpdate = true;
+    if (this.buildings.instanceColor) this.buildings.instanceColor.needsUpdate = true;
+
+    // 5. Roadside Trees along Dhaka boulevards
+    const tSpacing = 15;
+    const tStart = Math.floor((centerZ - 410) / tSpacing);
+    let tIdx = 0;
+    for (let r = 0; r < 55 && tIdx < 110; r++) {
+      const rowId = tStart + r;
+      const z = rowId * tSpacing;
+      const cx = getTrackCenterX(z);
+      const nearStation = STATIONS.some((s) => Math.abs(z - (s.distanceM - 48)) < 80);
+      for (const side of [-1, 1]) {
+        if (tIdx >= 110) break;
+        const seed = Math.abs(Math.sin(rowId * 91.7 + side * 14.3) * 12345.67) % 1;
+        const xOff = (nearStation ? 22 : 14.5) + seed * 3.5;
+        const sc = 0.85 + seed * 0.38;
+        _dummy.position.set(cx + side * xOff, 0, z + (seed - 0.5) * 4);
+        _dummy.rotation.set(0, seed * Math.PI * 2, 0);
+        _dummy.scale.set(sc, sc, sc);
+        _dummy.updateMatrix();
+        this.treeTrunks.setMatrixAt(tIdx, _dummy.matrix);
+        this.treeCanopies.setMatrixAt(tIdx, _dummy.matrix);
+        _color.setHSL(0.32 + (seed - 0.5) * 0.05, 0.44, 0.24 + seed * 0.12);
+        this.treeCanopies.setColorAt(tIdx, _color);
+        tIdx++;
+      }
+    }
+    this.treeTrunks.instanceMatrix.needsUpdate = true;
+    this.treeCanopies.instanceMatrix.needsUpdate = true;
+    if (this.treeCanopies.instanceColor) this.treeCanopies.instanceColor.needsUpdate = true;
+
+    // 6. Toggle visibility of the 16 stations cleanly by proximity
+    for (const st of this.stations) {
+      st.group.visible = Math.abs(st.def.distanceM - centerZ) < 620;
+    }
+  }
+
+  private updateTraffic(dt: number): void {
+    const isNightish = this.weather === 'night' || this.weather === 'monsoon' || this.weather === 'sunset';
+    this.trafficLights.visible = isNightish;
+
+    for (let i = 0; i < this.trafficVehicles.length; i++) {
+      const v = this.trafficVehicles[i];
+      v.zOffset += v.speed * dt;
+      if (v.zOffset > 390) v.zOffset -= 780;
+      if (v.zOffset < -390) v.zOffset += 780;
+
+      const worldZ = this.zMeters + v.zOffset;
+      const cx = getTrackCenterX(worldZ);
+      const yaw = getTrackYaw(worldZ);
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+
+      const wx = cx + v.laneX * cos;
+      const wz = worldZ - v.laneX * sin;
+
+      const w = v.type === 0 ? 2.45 : v.type === 2 ? 1.35 : 1.85;
+      const h = v.type === 0 ? 3.1 : v.type === 2 ? 1.75 : 1.48;
+      const len = v.type === 0 ? 9.2 : v.type === 2 ? 2.65 : 4.4;
+
+      _dummy.position.set(wx, 0.08, wz);
+      _dummy.rotation.set(0, yaw + (v.speed < 0 ? Math.PI : 0), 0);
+      _dummy.scale.set(w, h, len);
+      _dummy.updateMatrix();
+      this.trafficMeshes.setMatrixAt(i, _dummy.matrix);
+
+      if (isNightish) {
+        const dir = Math.sign(v.speed);
+        _dummy.position.set(wx + dir * (len * 0.52) * sin, 0.72, wz + dir * (len * 0.52) * cos);
+        _dummy.scale.set(w * 0.75, 1, 1);
+        _dummy.updateMatrix();
+        this.trafficLights.setMatrixAt(i, _dummy.matrix);
+      }
+    }
+    this.trafficMeshes.instanceMatrix.needsUpdate = true;
+    if (isNightish) this.trafficLights.instanceMatrix.needsUpdate = true;
+  }
+
+  private updateTrainTransform(dt: number): void {
+    const wheelSpin = this.speedMs * dt * 2.1;
+
+    for (let i = 0; i < TRAIN_CAR_COUNT; i++) {
+      const carZ = this.zMeters - CAR_LENGTH_M / 2 - i * (CAR_LENGTH_M + CAR_GAP_M);
+      const cx = getTrackCenterX(carZ);
+      const yaw = getTrackYaw(carZ);
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+
+      const car = this.trainCars[i];
+      car.group.position.set(cx + TRACK_GAUGE_OFFSET_X * cos, VIADUCT_HEIGHT_M + 0.16, carZ - TRACK_GAUGE_OFFSET_X * sin);
+      car.group.rotation.set(0, yaw, 0);
+
+      for (const w of car.wheels) {
+        w.rotation.x += wheelSpin;
+      }
+
+      // Smooth sliding train doors synced with PSDs
+      const slide = this.doorProgress * 0.68;
+      car.doorsLeft.forEach((d) => {
+        d.position.z = (d.userData.closedZ as number) - slide;
+      });
+      car.doorsRight.forEach((d) => {
+        d.position.z = (d.userData.closedZ as number) + slide;
+      });
+    }
+  }
+
+  private updateStationsAndPassengers(dt: number): void {
+    const nearIdx = this.getNearestStationIndex(this.zMeters);
+    const doorSlide = this.doorProgress * 0.72;
+
+    for (const st of this.stations) {
+      if (!st.group.visible) continue;
+
+      const isActiveStation = st.def.index === nearIdx && Math.abs(this.zMeters - st.def.distanceM) < 28;
+      const psdTarget = isActiveStation ? doorSlide : 0;
+
+      for (let k = 0; k < st.psdDoorsLeft.length; k++) {
+        const dl = st.psdDoorsLeft[k];
+        const dr = st.psdDoorsRight[k];
+        dl.position.z = (dl.userData.closedZ as number) - psdTarget;
+        dr.position.z = (dr.userData.closedZ as number) + psdTarget;
+        st.psdIndicators[k].color.setHex(isActiveStation && this.doorsOpen ? 0x10b981 : 0xef4444);
+        st.psdIndicators[k].emissive.setHex(isActiveStation && this.doorsOpen ? 0x10b981 : 0xef4444);
+      }
+
+      // Highlight stop target beacon when approaching target next station
+      const nextIdx = this.getNextStationIndex();
+      st.stopMarkerMat.color.setHex(st.def.index === nextIdx ? 0xfbbf24 : 0x059669);
+
+      // Animate AFC Smart Card Gate readers & swing flaps during passenger exchange
+      const tapPulse = isActiveStation && this.doorsOpen ? 0.55 + Math.max(0, Math.sin(this.simTimeSec * 12)) * 1.45 : 0.35;
+      for (let m = 0; m < st.afcReaderMats.length; m++) {
+        const rm = st.afcReaderMats[m];
+        if (isActiveStation && this.doorsOpen) {
+          const isRapidFlash = (Math.floor(this.simTimeSec * 5) + m) % 3 !== 0;
+          rm.color.setHex(isRapidFlash ? 0x34d399 : 0x38bdf8);
+          rm.emissive.setHex(isRapidFlash ? 0x10b981 : 0x0ea5e9);
+          rm.emissiveIntensity = tapPulse;
+        } else {
+          rm.color.setHex(0x10b981);
+          rm.emissive.setHex(0x059669);
+          rm.emissiveIntensity = 0.35;
+        }
+      }
+      for (let f = 0; f < st.afcFlaps.length; f++) {
+        const fl = st.afcFlaps[f];
+        fl.position.z = (fl.userData.baseZ as number) + (isActiveStation && this.doorsOpen ? 0.28 : 0);
+      }
+
+      // Animate 3D passengers boarding / exiting smoothly when doors are open
+      for (const p of st.passengers) {
+        if (isActiveStation && this.doorsOpen) {
+          p.walkPhase += dt * 4.2;
+          const bob = Math.abs(Math.sin(p.walkPhase)) * 0.08;
+          const shift = Math.sin(this.boardingProgress * Math.PI) * 1.35 * p.walkDir;
+          p.group.position.x = THREE.MathUtils.clamp(p.baseLocalX + shift, 4.45, 7.6);
+          p.group.position.y = VIADUCT_HEIGHT_M + 1.51 + bob;
+        } else {
+          p.group.position.x = THREE.MathUtils.damp(p.group.position.x, p.baseLocalX, 4.5, dt);
+          p.group.position.y = VIADUCT_HEIGHT_M + 1.51;
+        }
+      }
+    }
+  }
+
+  private updateCabAndWipers(dt: number): void {
+    const showCab = (this.cameraMode === 'cab' || this.cameraMode === 'desk') && this.screen !== 'menu';
+    this.cabInteriorGroup.visible = showCab;
+    if (this.leadNoseMesh) this.leadNoseMesh.visible = !showCab;
+    if (this.leadWindshieldMesh) this.leadWindshieldMesh.visible = !showCab;
+    if (this.wiperExtLeft) this.wiperExtLeft.visible = !showCab;
+    if (this.wiperExtRight) this.wiperExtRight.visible = !showCab;
+
+    // Smooth master controller lever rotation across B4..N..P4
+    const effectiveInput = this.eBrakeActive
+      ? -1.25
+      : this.controlMode === 'pro'
+        ? this.notch / 4
+        : this.casualThrottle;
+    const targetLeverRotX = -effectiveInput * 0.62;
+    this.cabLeverPivot.rotation.x = THREE.MathUtils.damp(this.cabLeverPivot.rotation.x, targetLeverRotX, 14, dt);
+    this.cabDirLever.rotation.x = this.direction === 'FWD' ? -0.35 : 0.35;
+    this.cabEBrakeBtn.position.y = this.eBrakeActive ? 1.04 : 1.08;
+
+    // Dual working windshield wipers (both interior cab view and exterior view!)
+    if (this.wipersOn || this.weather === 'monsoon') {
+      const speed = this.weather === 'monsoon' ? 3.8 : 2.5;
+      this.wiperAngle += dt * speed;
+      const sweep = Math.sin(this.wiperAngle) * 0.92;
+      this.wiperLeft.rotation.z = sweep;
+      this.wiperRight.rotation.z = sweep;
+      this.wiperExtLeft.rotation.z = sweep;
+      this.wiperExtRight.rotation.z = sweep;
+    } else {
+      this.wiperLeft.rotation.z = THREE.MathUtils.damp(this.wiperLeft.rotation.z, -0.78, 8, dt);
+      this.wiperRight.rotation.z = THREE.MathUtils.damp(this.wiperRight.rotation.z, -0.78, 8, dt);
+      this.wiperExtLeft.rotation.z = THREE.MathUtils.damp(this.wiperExtLeft.rotation.z, -0.78, 8, dt);
+      this.wiperExtRight.rotation.z = THREE.MathUtils.damp(this.wiperExtRight.rotation.z, -0.78, 8, dt);
+    }
+
+    // Live digital cluster canvas inside cab
+    if (showCab && this.simTimeSec - this.lastClusterUpdate > 0.14) {
+      this.lastClusterUpdate = this.simTimeSec;
+      const nextSt = STATIONS[this.getNextStationIndex()] ?? STATIONS[STATIONS.length - 1];
+      this.cabCluster.render(
+        this.speedMs * 3.6,
+        getSpeedLimitAtZ(this.zMeters),
+        this.notch,
+        this.direction,
+        this.doorsOpen,
+        this.eBrakeActive,
+        nextSt.nameEn
+      );
+    }
+  }
+
+  private updateSparksAndRain(dt: number): void {
+    // Pantograph contact sparks during acceleration or wet monsoon weather
+    const pantoZ = this.zMeters - CAR_LENGTH_M * 1.5 - CAR_GAP_M;
+    const pcx = getTrackCenterX(pantoZ);
+    const pyaw = getTrackYaw(pantoZ);
+    const pPosX = pcx + TRACK_GAUGE_OFFSET_X * Math.cos(pyaw);
+    const pPosZ = pantoZ - TRACK_GAUGE_OFFSET_X * Math.sin(pyaw);
+    this.sparkGroup.position.set(pPosX, VIADUCT_HEIGHT_M + 6.45, pPosZ);
+
+    const speedKmh = Math.abs(this.speedMs * 3.6);
+    const triggerChance =
+      (this.weather === 'monsoon' ? 0.35 : 0.08) * (this.notch > 0 ? 1.5 : 0.5) * Math.min(1, speedKmh / 25);
+    this.rainDropSparkCooldown = Math.max(0, this.rainDropSparkCooldown - dt);
+    let activeSparks = 0;
+
+    const attr = this.sparkPoints.geometry.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < this.sparkLife.length; i++) {
+      if (this.sparkLife[i] <= 0 && Math.random() < triggerChance * dt * 10) {
+        this.sparkLife[i] = 0.15 + Math.random() * 0.25;
+        attr.setXYZ(i, (Math.random() - 0.5) * 0.35, 0, (Math.random() - 0.5) * 0.35);
+        this.sparkVel[i * 3] = (Math.random() - 0.5) * 6;
+        this.sparkVel[i * 3 + 1] = 1.2 + Math.random() * 3.5;
+        this.sparkVel[i * 3 + 2] = -this.speedMs * 0.4 + (Math.random() - 0.5) * 4;
+        if (this.rainDropSparkCooldown <= 0 && this.screen === 'playing') {
+          this.audio.playSparkCrack();
+          this.rainDropSparkCooldown = 0.4;
+        }
+      }
+      if (this.sparkLife[i] > 0) {
+        this.sparkLife[i] -= dt;
+        const x = attr.getX(i) + this.sparkVel[i * 3] * dt;
+        const y = attr.getY(i) + this.sparkVel[i * 3 + 1] * dt;
+        const z = attr.getZ(i) + this.sparkVel[i * 3 + 2] * dt;
+        this.sparkVel[i * 3 + 1] -= 9.8 * dt;
+        attr.setXYZ(i, x, y, z);
+        activeSparks++;
+      } else {
+        attr.setXYZ(i, 0, -999, 0);
+      }
+    }
+    attr.needsUpdate = true;
+    this.sparkLight.intensity = activeSparks > 0 ? Math.min(8, activeSparks * 1.4) : 0;
+
+    // 3D Monsoon raindrops
+    const isRain = this.weather === 'monsoon';
+    this.rainLines.visible = isRain;
+    if (isRain) {
+      this.rainLines.position.copy(this.camera.position);
+      for (let i = 0; i < this.rainPositions.length; i += 6) {
+        this.rainPositions[i + 1] -= 36 * dt;
+        this.rainPositions[i + 4] -= 36 * dt;
+        this.rainPositions[i + 2] -= (this.speedMs * 0.65 + 4) * dt;
+        this.rainPositions[i + 5] -= (this.speedMs * 0.65 + 4) * dt;
+
+        if (this.rainPositions[i + 1] < -16) {
+          const rx = (Math.random() - 0.5) * 90;
+          const ry = 22 + Math.random() * 14;
+          const rz = (Math.random() - 0.5) * 100;
+          this.rainPositions[i] = rx;
+          this.rainPositions[i + 1] = ry;
+          this.rainPositions[i + 2] = rz;
+          this.rainPositions[i + 3] = rx - 0.16;
+          this.rainPositions[i + 4] = ry - 1.65;
+          this.rainPositions[i + 5] = rz - 0.35;
+        }
+      }
+      (this.rainLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    // Headlight volumetric cones & spot light intensity (0=Off, 1=Low, 2=High)
+    const hlBoost = 0.75 + (this.currentSave.upgrades.headlights - 1) * 0.25;
+    const beamScale = this.headlightMode === 2 ? 1.45 : this.headlightMode === 1 ? 1.0 : 0.0;
+    const isDark = this.weather === 'night' || this.weather === 'monsoon' || this.weather === 'sunset';
+    const isInsideCab = this.cameraMode === 'cab' || this.cameraMode === 'desk';
+    this.headlightCones.forEach((c) => {
+      c.visible = this.headlightMode > 0 && (isDark || this.headlightMode === 2) && !isInsideCab;
+    });
+    this.headlightBeamMat.opacity = (this.weather === 'night' ? 0.1 : 0.055) * hlBoost * beamScale;
+    this.headlightSpot.intensity = (isDark ? 36 : 12) * hlBoost * beamScale;
+    this.headlightSpot.distance = this.headlightMode === 2 ? 155 : 95;
+    this.headlightLensMat.color.setHex(this.headlightMode > 0 ? 0xfff8dc : 0x55585a);
+
+    // Cabin window interior lighting
+    const targetWinGlow = this.cabinLightsOn
+      ? this.weather === 'night'
+        ? 1.35
+        : this.weather === 'monsoon'
+          ? 0.9
+          : this.weather === 'sunset'
+            ? 0.65
+            : 0.18
+      : 0.04;
+    this.windowEmissiveMat.emissiveIntensity = targetWinGlow;
+  }
+
+  private updateCamera(dt: number): void {
+    const leadCarGroup = this.trainCars[0]?.group;
+    if (!leadCarGroup) return;
+    leadCarGroup.updateMatrixWorld(true);
+
+    // Gentle speed-based FOV cue (only update projection matrix when actually changed)
+    const speedFrac = Math.min(1, Math.abs(this.speedMs * 3.6) / 90);
+    const targetFov = this.cameraMode === 'cab' ? 62 + speedFrac * 4.5 : 56 + speedFrac * 4;
+    const nextFov = THREE.MathUtils.damp(this.camera.fov, targetFov, 4, dt);
+    if (Math.abs(nextFov - this.camera.fov) > 0.02) {
+      this.camera.fov = nextFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    if (this.screen === 'menu') {
+      // Silky live showcase camera panning gently alongside the stationary MRT train
+      const pan = Math.sin(this.simTimeSec * 0.22) * 14;
+      _vA.set(17 + Math.cos(this.simTimeSec * 0.15) * 6, 8.2, 22 + pan * 0.6);
+      _vB.set(-1.5, 2.6, -14);
+      leadCarGroup.localToWorld(_vA);
+      leadCarGroup.localToWorld(_vB);
+      this.camera.position.copy(_vA);
+      this.camera.lookAt(_vB);
+      this.sunLight.position.set(_vB.x + 55, 92, _vB.z + 38);
+      this.sunLight.target.position.copy(_vB);
+      return;
+    }
+
+    // Desired camera offset in LEAD CAR LOCAL SPACE — completely eliminates world-space lag jitter!
+    if (this.cameraMode === 'cab') {
+      _targetCamPos.set(0.0, 2.98, 8.28);
+      _targetLookAt.set(0.0, 2.26, 72);
+    } else if (this.cameraMode === 'desk') {
+      // Dedicated close-up view of the interactive 3D control desk (levers, digital cluster, E-brake)
+      _targetCamPos.set(0.28, 2.54, 7.62);
+      _targetLookAt.set(-0.08, 1.38, 10.65);
+    } else if (this.cameraMode === 'chase') {
+      _targetCamPos.set(11.2, 8.6, -24.0);
+      _targetLookAt.set(0.0, 2.6, 26.0);
+    } else if (this.cameraMode === 'drone') {
+      _targetCamPos.set(36.0, 26.0, -24.0);
+      _targetLookAt.set(-1.0, 2.0, -8.0);
+    } else if (this.cameraMode === 'nose') {
+      // Low dramatic rail-hugging front bumper angle
+      _targetCamPos.set(0.0, 1.15, 11.4);
+      _targetLookAt.set(0.0, 1.25, 95.0);
+    } else {
+      // Platform walk angle watching train glide past PSDs & glowing AFC Smart Card gates
+      _targetCamPos.set(7.4, 3.25, 26.0);
+      _targetLookAt.set(0.0, 2.6, -8.0);
+    }
+
+    // Snap immediately when entering/exiting rigid interior or nose cams so view is crisp on frame 1
+    const isRigidCam = this.cameraMode === 'cab' || this.cameraMode === 'desk' || this.cameraMode === 'nose';
+    const wasRigidCam = this.lastCameraMode === 'cab' || this.lastCameraMode === 'desk' || this.lastCameraMode === 'nose';
+    if (isRigidCam || wasRigidCam) {
+      this.smoothCamOffset.copy(_targetCamPos);
+      this.smoothLookOffset.copy(_targetLookAt);
+    } else {
+      this.smoothCamOffset.x = THREE.MathUtils.damp(this.smoothCamOffset.x, _targetCamPos.x, 7, dt);
+      this.smoothCamOffset.y = THREE.MathUtils.damp(this.smoothCamOffset.y, _targetCamPos.y, 7, dt);
+      this.smoothCamOffset.z = THREE.MathUtils.damp(this.smoothCamOffset.z, _targetCamPos.z, 7, dt);
+      this.smoothLookOffset.x = THREE.MathUtils.damp(this.smoothLookOffset.x, _targetLookAt.x, 7, dt);
+      this.smoothLookOffset.y = THREE.MathUtils.damp(this.smoothLookOffset.y, _targetLookAt.y, 7, dt);
+      this.smoothLookOffset.z = THREE.MathUtils.damp(this.smoothLookOffset.z, _targetLookAt.z, 7, dt);
+    }
+    this.lastCameraMode = this.cameraMode;
+
+    // Transform local offset rigidly into world space — ZERO random shake, ZERO frame lag!
+    _vA.copy(this.smoothCamOffset);
+    _vB.copy(this.smoothLookOffset);
+    leadCarGroup.localToWorld(_vA);
+    leadCarGroup.localToWorld(_vB);
+
+    this.camera.position.copy(_vA);
+    this.camera.lookAt(_vB);
+
+    // Keep directional shadow frustum pinned smoothly around train
+    this.sunLight.position.set(leadCarGroup.position.x + 55, 92, leadCarGroup.position.z + 38);
+    this.sunLight.target.position.set(leadCarGroup.position.x, VIADUCT_HEIGHT_M, leadCarGroup.position.z);
+  }
+
+  private stepPhysics(dt: number): void {
+    if (this.screen !== 'playing') {
+      this.audio.update(0, 0, false, this.weather === 'monsoon', this.cameraMode === 'cab', false);
+      return;
+    }
+
+    this.runElapsedSec += dt;
+    if (this.errorBannerTimer > 0) {
+      this.errorBannerTimer -= dt;
+      if (this.errorBannerTimer <= 0) this.errorBanner = null;
+    }
+
+    // Welcome announcement at mission start
+    if (!this.announcedWelcome && this.runElapsedSec > 0.6) {
+      this.announcedWelcome = true;
+      this.audio.announceWelcome(STATIONS[this.endStationIndex] ?? STATIONS[STATIONS.length - 1]);
+    }
+
+    // ATO (Automatic Train Operation / CBTC Autopilot) smooth driving controller
+    if (this.atoEnabled && !this.eBrakeActive) {
+      const nextIdx = this.getNextStationIndex();
+      const targetSt = STATIONS[nextIdx] ?? STATIONS[STATIONS.length - 1];
+      const distRemaining = targetSt.distanceM - this.zMeters;
+      const speedKmhNow = Math.abs(this.speedMs * 3.6);
+      const limitKmhNow = getSpeedLimitAtZ(this.zMeters);
+
+      if (this.doorsOpen) {
+        this.notch = 0;
+        this.casualThrottle = 0;
+        if (this.boardingProgress >= 1) {
+          this.atoDwellTimer += dt;
+          if (this.atoDwellTimer > 1.0) {
+            this.atoDwellTimer = 0;
+            this.toggleDoors();
+          }
+        }
+      } else if (distRemaining <= 1.2 && Math.abs(this.speedMs) < 0.8) {
+        this.speedMs = 0;
+        this.notch = 0;
+        this.casualThrottle = 0;
+        if (!this.servedStations.has(nextIdx)) {
+          this.toggleDoors();
+        }
+      } else {
+        // Safe braking curve target speed v = sqrt(2 * a * d)
+        const targetStopMs = Math.sqrt(Math.max(0, 2 * 0.88 * Math.max(0, distRemaining - 0.1)));
+        const maxCruiseMs = (limitKmhNow - 3) / 3.6;
+        const desiredMs = Math.min(maxCruiseMs, targetStopMs);
+        const errMs = desiredMs - this.speedMs;
+
+        if (errMs > 3.5) {
+          this.notch = 4;
+          this.casualThrottle = 1.0;
+        } else if (errMs > 1.8) {
+          this.notch = 2;
+          this.casualThrottle = 0.55;
+        } else if (errMs > 0.35) {
+          this.notch = 1;
+          this.casualThrottle = 0.25;
+        } else if (errMs > -0.45) {
+          this.notch = 0;
+          this.casualThrottle = 0;
+        } else if (errMs > -1.8) {
+          this.notch = -1;
+          this.casualThrottle = -0.35;
+        } else if (errMs > -3.5) {
+          this.notch = -2;
+          this.casualThrottle = -0.65;
+        } else {
+          this.notch = -3;
+          this.casualThrottle = -0.9;
+        }
+        void speedKmhNow;
+      }
+    }
+
+    const wetGrip = WEATHER_META[this.weather].wetGrip;
+    const accelScale = 1 + (this.currentSave.upgrades.acceleration - 1) * 0.12;
+    const brakeScale = 1 + (this.currentSave.upgrades.braking - 1) * 0.14;
+
+    const rawInput =
+      this.controlMode === 'pro' ? this.notch / 4 : this.casualThrottle;
+
+    let accelMs2 = 0;
+    const dirSign = this.direction === 'FWD' ? 1 : -1;
+
+    if (this.eBrakeActive) {
+      const decel = 1.95 * brakeScale * wetGrip;
+      if (Math.abs(this.speedMs) > 0.05) {
+        accelMs2 = -Math.sign(this.speedMs) * decel;
+      } else {
+        this.speedMs = 0;
+      }
+      if (!this.announcedEBrake && Math.abs(this.speedMs) > 1.5) {
+        this.announcedEBrake = true;
+        this.audio.announceEBrake();
+      }
+    } else if (this.doorsOpen) {
+      this.announcedEBrake = false;
+      this.speedMs = 0;
+      if (rawInput > 0.05 && this.errorBannerTimer <= 0) {
+        this.showWarning('Close doors before accelerating');
+      }
+    } else if (rawInput > 0) {
+      this.announcedEBrake = false;
+      accelMs2 = rawInput * 1.15 * accelScale * wetGrip * dirSign;
+    } else if (rawInput < 0) {
+      this.announcedEBrake = false;
+      const decel = Math.abs(rawInput) * 1.38 * brakeScale * wetGrip;
+      if (Math.abs(this.speedMs) > 0.04) {
+        accelMs2 = -Math.sign(this.speedMs) * decel;
+      } else {
+        this.speedMs = 0;
+      }
+    } else if (this.controlMode === 'casual' && Math.abs(this.speedMs) > 0.2) {
+      this.announcedEBrake = false;
+      accelMs2 = -Math.sign(this.speedMs) * 0.08;
+    }
+
+    // Track passenger ride comfort based on smooth acceleration/braking jerk
+    const jerk = Math.abs(accelMs2 - this.lastAccelMs2);
+    if (jerk > 1.65 && Math.abs(this.speedMs) > 2) {
+      this.comfortScore = Math.max(40, this.comfortScore - jerk * 1.4);
+    } else {
+      this.comfortScore = Math.min(100, this.comfortScore + dt * 0.45);
+    }
+    this.lastAccelMs2 = accelMs2;
+
+    // Aerodynamic + rolling resistance
+    const drag = this.speedMs * Math.abs(this.speedMs) * 0.00048 + Math.sign(this.speedMs) * 0.022;
+    if (Math.abs(this.speedMs) > 0.01 || Math.abs(accelMs2) > 0) {
+      this.speedMs += (accelMs2 - (Math.abs(this.speedMs) > 0.05 ? drag : 0)) * dt;
+    }
+    if (Math.abs(this.speedMs) < 0.04 && rawInput <= 0) {
+      this.speedMs = 0;
+    }
+    this.speedMs = THREE.MathUtils.clamp(this.speedMs, -9.5, 28.5);
+
+    const prevZ = this.zMeters;
+    this.zMeters = THREE.MathUtils.clamp(this.zMeters + this.speedMs * dt, 0, TOTAL_LINE_LENGTH_M + 20);
+    const stepM = Math.abs(this.zMeters - prevZ);
+    this.distanceAccumM += stepM;
+    if (this.distanceAccumM >= 250) {
+      const deltaKm = this.distanceAccumM / 1000;
+      this.distanceAccumM = 0;
+      this.callbacks.onDistanceTick(deltaKm, this.weather === 'monsoon');
+    }
+
+    // Door animation & passenger boarding cycle (sped up by AFC Smart Card Gate & Escalator Tycoon upgrades!)
+    const targetDoor = this.doorsOpen ? 1 : 0;
+    this.doorProgress = THREE.MathUtils.damp(this.doorProgress, targetDoor, 6.2, dt);
+    if (this.doorsOpen) {
+      const nearIdx = this.getNearestStationIndex(this.zMeters);
+      if (nearIdx >= 0 && Math.abs(this.zMeters - STATIONS[nearIdx].distanceM) < 28) {
+        const flowSpeedBoost =
+          1 + (this.currentSave.tycoon.afcGateLevel - 1) * 0.12 + (this.currentSave.tycoon.escalatorLevel - 1) * 0.1;
+        this.boardingProgress = Math.min(1, this.boardingProgress + (dt / 4.2) * flowSpeedBoost);
+
+        // Play authentic subtle contactless smart-card tap beeps while riders stream through AFC gates
+        this.cardTapSoundCooldown = Math.max(0, this.cardTapSoundCooldown - dt);
+        if (this.boardingProgress < 0.96 && this.cardTapSoundCooldown <= 0) {
+          this.audio.playCardTapBeep(Math.random() < 0.72);
+          this.cardTapSoundCooldown = Math.max(0.32, 0.78 / flowSpeedBoost) + Math.random() * 0.25;
+        }
+
+        if (this.boardingProgress >= 1 && !this.servedStations.has(nearIdx)) {
+          this.evaluateAndServeStation(nearIdx);
+        }
+      }
+    } else {
+      this.boardingProgress = 0;
+    }
+
+    // Track overspeed penalty
+    const speedKmh = Math.abs(this.speedMs * 3.6);
+    const limitKmh = getSpeedLimitAtZ(this.zMeters);
+    if (speedKmh > limitKmh + 2) {
+      this.overspeedSeconds += dt;
+    }
+
+    // Realistic Sequential Bilingual Bangla + English Station Announcements
+    const nextIdx = this.getNextStationIndex();
+    const nextSt = STATIONS[nextIdx];
+    if (nextSt) {
+      const dist = nextSt.distanceM - this.zMeters;
+      const isTerminus = nextIdx === this.endStationIndex;
+      if (dist > 450 && dist < 950 && this.announcedNextIdx !== nextIdx && speedKmh > 12) {
+        this.announcedNextIdx = nextIdx;
+        this.audio.announceStation(nextSt, false, false);
+      } else if (dist > 45 && dist < 210 && this.announcedApproachIdx !== nextIdx) {
+        this.announcedApproachIdx = nextIdx;
+        this.audio.announceStation(nextSt, true, isTerminus);
+      }
+    }
+
+    // Update procedural audio engine
+    this.audio.update(
+      speedKmh,
+      rawInput,
+      this.eBrakeActive,
+      this.weather === 'monsoon',
+      this.cameraMode === 'cab',
+      true
+    );
+  }
+
+  private evaluateAndServeStation(stationIndex: number): void {
+    const st = STATIONS[stationIndex];
+    const signedErr = this.zMeters - st.distanceM;
+    const absErr = Math.abs(signedErr);
+
+    let grade: StopEvaluation['grade'] = 'OK';
+    let bonusTaka = 120;
+    if (absErr <= 0.5) {
+      grade = 'PERFECT';
+      bonusTaka = 500;
+      this.perfectStops++;
+    } else if (absErr <= 2.5) {
+      grade = 'GOOD';
+      bonusTaka = 280;
+    } else if (absErr <= 6.0) {
+      grade = 'OK';
+      bonusTaka = 160;
+    } else {
+      grade = 'MISSED';
+      bonusTaka = 60;
+    }
+
+    const totalStops = Math.max(1, this.endStationIndex - this.startStationIndex);
+    const doneStops = stationIndex - this.startStationIndex;
+    const expectedSec = (doneStops / totalStops) * this.scheduledArrivalSec;
+    const onTimeDeltaSec = Math.round(this.runElapsedSec - expectedSec);
+
+    if (Math.abs(onTimeDeltaSec) <= 20) {
+      bonusTaka += 100;
+    }
+
+    // Authentic Dhaka MRT Line-6 Smart Card (MRT Pass / Rapid Pass vs Single Journey Ticket) economy
+    const tycoon = this.currentSave.tycoon;
+    const fareMeta = FARE_POLICY_META[tycoon.farePolicy];
+    const isHub = stationIndex === 5 || stationIndex === 8 || stationIndex === 10 || stationIndex === 15;
+    const satBoost = 0.78 + (tycoon.stationSatisfaction / 100) * 0.42;
+    const demandScale = fareMeta.demandFactor * satBoost * (1 + (tycoon.escalatorLevel - 1) * 0.08);
+
+    const alighting =
+      stationIndex >= this.endStationIndex
+        ? this.passengersOnboard
+        : Math.min(this.passengersOnboard, Math.round((32 + (isHub ? 68 : 22)) * (0.9 + Math.random() * 0.2)));
+    const boarding =
+      stationIndex >= this.endStationIndex
+        ? 0
+        : Math.min(240, Math.round((44 + (isHub ? 86 : 32)) * demandScale));
+
+    this.passengersOnboard = Math.max(0, Math.min(720, this.passengersOnboard - alighting + boarding));
+    this.totalPassengersCarried += boarding;
+
+    // Rapid Pass / MRT Pass adoption grows as AFC Smart Card Gates are upgraded (66% -> 90%)
+    const totalGateTaps = boarding + alighting;
+    const rapidPassRatio = Math.min(0.9, 0.66 + (tycoon.afcGateLevel - 1) * 0.06);
+    const rapidPassCount = Math.round(totalGateTaps * rapidPassRatio);
+    const sjtCount = Math.max(0, totalGateTaps - rapidPassCount);
+
+    // Distance-based fare deduction on exit taps (with realistic 10% Rapid Pass discount)
+    const tripStartIdx = Math.max(0, Math.min(this.startStationIndex, stationIndex - 1));
+    const avgRapidFare = calculateMrtFareTaka(tripStartIdx, stationIndex, tycoon.farePolicy, true);
+    const avgSjtFare = calculateMrtFareTaka(tripStartIdx, stationIndex, tycoon.farePolicy, false);
+    const exitedRapid = Math.round(alighting * rapidPassRatio);
+    const exitedSjt = Math.max(0, alighting - exitedRapid);
+    const fareRevenueTaka = Math.round(exitedRapid * avgRapidFare + exitedSjt * avgSjtFare * 0.35 + boarding * avgRapidFare * 0.12);
+
+    // Tycoon Retail Kiosks & Digital Ad Screens ancillary income per station stop
+    const retailIncome = (tycoon.retailShopLevel - 1) * (isHub ? 240 : 140) + (isHub ? 120 : 60);
+    const adIncome = (tycoon.adScreenLevel - 1) * (isHub ? 210 : 120) + 45;
+    const ancillaryTaka = Math.round((retailIncome + adIncome) * (0.85 + Math.random() * 0.3));
+
+    // Traction electricity & station maintenance operating cost per segment
+    const operatingCostTaka = Math.round((isHub ? 190 : 135) + this.passengersOnboard * 0.18);
+
+    const netStopTaka = Math.max(0, bonusTaka + fareRevenueTaka + ancillaryTaka - operatingCostTaka);
+
+    this.sessionFareTaka += fareRevenueTaka;
+    this.sessionAncillaryTaka += ancillaryTaka;
+    this.sessionOperatingCostTaka += operatingCostTaka;
+    this.sessionRapidPassCount += rapidPassCount;
+    this.sessionSjtCount += sjtCount;
+    this.sessionTaka += netStopTaka;
+
+    this.lastCardTapEvent = {
+      stationNameEn: st.nameEn,
+      stationNameBn: st.nameBn,
+      rapidPassCount,
+      sjtCount,
+      exitedCount: alighting,
+      avgFareTaka: Math.round((avgRapidFare + avgSjtFare) / 2),
+      fareRevenueTaka,
+      ancillaryTaka,
+      operatingCostTaka,
+    };
+
+    this.servedStations.add(stationIndex);
+    this.stopErrors.push(absErr);
+    const evalResult: StopEvaluation = {
+      stationNameEn: st.nameEn,
+      stationNameBn: st.nameBn,
+      errorM: absErr,
+      signedErrorM: signedErr,
+      grade,
+      bonusTaka: netStopTaka,
+      onTimeDeltaSec,
+    };
+    this.lastStopEval = evalResult;
+    this.callbacks.onStopEvaluated(evalResult, stationIndex);
+
+    // Check if mission / route end station reached!
+    if (stationIndex >= this.endStationIndex) {
+      window.setTimeout(() => {
+        if (!this.disposed && this.screen === 'playing') {
+          this.completeRun();
+        }
+      }, 950);
+    }
+  }
+
+  private completeRun(): void {
+    this.screen = 'results';
+    this.atoEnabled = false;
+    this.audio.setHorn(false);
+    const avgErr =
+      this.stopErrors.length > 0
+        ? this.stopErrors.reduce((a, b) => a + b, 0) / this.stopErrors.length
+        : 0;
+    const totalToServe = Math.max(1, this.endStationIndex - this.startStationIndex);
+    const distKm = Math.abs(STATIONS[this.endStationIndex].distanceM - STATIONS[this.startStationIndex].distanceM) / 1000;
+    const delta = Math.round(this.runElapsedSec - this.scheduledArrivalSec);
+
+    const missionBonus = this.activeMission ? this.activeMission.rewardTaka : Math.round(distKm * 220);
+    const punctualityBonus = delta <= 15 ? 400 : delta <= 45 ? 150 : 0;
+    const safetyBonus = this.overspeedSeconds < 2 ? 300 : 0;
+    const comfortBonus = this.comfortScore >= 90 ? 250 : this.comfortScore >= 75 ? 100 : 0;
+    const totalTaka = this.sessionTaka + missionBonus + punctualityBonus + safetyBonus + comfortBonus;
+    const earnedXp = (this.activeMission ? this.activeMission.xpReward : Math.round(distKm * 45)) + this.perfectStops * 45;
+
+    let rating: RunResultSummary['rating'] = 'B';
+    if (avgErr <= 1.2 && this.overspeedSeconds < 3 && delta <= 25) rating = 'S';
+    else if (avgErr <= 3.0 && this.overspeedSeconds < 8) rating = 'A';
+    else if (avgErr > 8) rating = 'C';
+
+    const summary: RunResultSummary = {
+      missionTitleEn: this.activeMission ? this.activeMission.titleEn : 'Free Drive MRT Line-6',
+      missionTitleBn: this.activeMission ? this.activeMission.titleBn : 'ফ্রি ড্রাইভ',
+      isFreeDrive: !this.activeMission,
+      stationsServed: this.servedStations.size,
+      totalStationsToServe: totalToServe,
+      distanceKm: distKm,
+      elapsedSec: Math.round(this.runElapsedSec),
+      scheduleDeltaSec: delta,
+      avgStopErrorM: avgErr,
+      perfectStops: this.perfectStops,
+      overspeedSeconds: Math.round(this.overspeedSeconds),
+      comfortPercent: Math.round(this.comfortScore),
+      passengersCarried: this.totalPassengersCarried,
+      rapidPassUsed: this.sessionRapidPassCount,
+      sjtUsed: this.sessionSjtCount,
+      fareRevenueTaka: this.sessionFareTaka,
+      ancillaryRevenueTaka: this.sessionAncillaryTaka,
+      operatingCostTaka: this.sessionOperatingCostTaka,
+      earnedTaka: totalTaka,
+      earnedXp,
+      rating,
+      bonusBreakdown: [
+        { label: this.activeMission ? 'Mission Completion' : 'Route Contract Pay', amount: missionBonus },
+        { label: 'Smart Card Fare Revenue', amount: this.sessionFareTaka },
+        { label: 'Retail & Digital Ad Income', amount: this.sessionAncillaryTaka },
+        { label: 'Punctuality & Comfort Bonus', amount: punctualityBonus + comfortBonus },
+        { label: 'ATP Safety Bonus', amount: safetyBonus },
+        { label: 'Traction & Maintenance Cost', amount: -this.sessionOperatingCostTaka },
+      ],
+    };
+
+    this.callbacks.onRunFinished(summary, this.activeMission ? this.activeMission.id : null);
+    this.pushHudSnapshot(true);
+  }
+
+  private tick = (): void => {
+    if (this.disposed || this.contextLost) return;
+
+    const now = performance.now();
+    const rawDt = (now - this.lastTime) / 1000;
+    this.lastTime = now;
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    this.simTimeSec += dt;
+
+    this.stepPhysics(dt);
+    this.updateCorridorGeometry(this.zMeters);
+    this.updateTraffic(dt);
+    this.updateTrainTransform(dt);
+    this.updateOncomingAndSignals(dt);
+    this.updateStationsAndPassengers(dt);
+    this.updateCabAndWipers(dt);
+    this.updateSparksAndRain(dt);
+    this.updateCamera(dt);
+
+    this.renderer.render(this.scene, this.camera);
+
+    // Push throttled HUD snapshot to React (~15 Hz so React never bottlenecks 60fps loop)
+    if (now - this.lastHudPush > 66) {
+      this.lastHudPush = now;
+      this.pushHudSnapshot(false);
+    }
+
+    this.scheduleNextFrame();
+  };
+
+  private scheduleNextFrame(): void {
+    if (this.disposed) return;
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (!gl || !gl.fenceSync) {
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private pushHudSnapshot(force: boolean): void {
+    if (!force && this.disposed) return;
+    const nextIdx = this.getNextStationIndex();
+    const nearIdx = this.getNearestStationIndex(this.zMeters);
+    const nextSt = STATIONS[nextIdx] ?? STATIONS[STATIONS.length - 1];
+    const distToNext = nextSt.distanceM - this.zMeters;
+    const inStationZone = Math.abs(this.zMeters - STATIONS[nearIdx].distanceM) <= 18;
+    const stopErrorM = inStationZone ? this.zMeters - STATIONS[nearIdx].distanceM : null;
+
+    const totalMins = this.clockBaseMinutes + this.runElapsedSec / 60;
+    const hh = String(Math.floor(totalMins / 60) % 24).padStart(2, '0');
+    const mm = String(Math.floor(totalMins % 60)).padStart(2, '0');
+    const ss = String(Math.floor((totalMins * 60) % 60)).padStart(2, '0');
+
+    const totalStops = Math.max(1, this.endStationIndex - this.startStationIndex);
+    const progressFrac = THREE.MathUtils.clamp(
+      (this.zMeters - STATIONS[this.startStationIndex].distanceM) /
+        Math.max(1, STATIONS[this.endStationIndex].distanceM - STATIONS[this.startStationIndex].distanceM),
+      0,
+      1
+    );
+    const scheduleDeltaSec = Math.round(this.runElapsedSec - progressFrac * this.scheduledArrivalSec);
+
+    const snap: HudSnapshot = {
+      screen: this.screen,
+      zMeters: this.zMeters,
+      speedKmh: Math.abs(this.speedMs * 3.6),
+      speedLimitKmh: getSpeedLimitAtZ(this.zMeters),
+      notch: this.notch,
+      casualThrottle: this.casualThrottle,
+      direction: this.direction,
+      eBrakeActive: this.eBrakeActive,
+      atoEnabled: this.atoEnabled,
+      doorsOpen: this.doorsOpen,
+      doorProgress: this.doorProgress,
+      boardingProgress: this.boardingProgress,
+      headlightsOn: this.headlightMode > 0,
+      headlightMode: this.headlightMode,
+      cabinLightsOn: this.cabinLightsOn,
+      wipersOn: this.wipersOn,
+      cameraMode: this.cameraMode,
+      weather: this.weather,
+      currentStationIndex: nearIdx,
+      nextStationIndex: nextIdx,
+      endStationIndex: this.endStationIndex,
+      startStationIndex: this.startStationIndex,
+      distanceToNextM: distToNext,
+      inStationZone,
+      stopErrorM,
+      readyToDepart: this.servedStations.has(nearIdx) && !this.doorsOpen && totalStops > 0,
+      clockText: `${hh}:${mm}:${ss}`,
+      scheduleDeltaSec,
+      isOverspeeding: Math.abs(this.speedMs * 3.6) > getSpeedLimitAtZ(this.zMeters) + 2,
+      sessionTaka: this.sessionTaka,
+      sessionFareTaka: this.sessionFareTaka,
+      sessionAncillaryTaka: this.sessionAncillaryTaka,
+      sessionOperatingCostTaka: this.sessionOperatingCostTaka,
+      sessionRapidPassCount: this.sessionRapidPassCount,
+      sessionSjtCount: this.sessionSjtCount,
+      lastCardTapEvent: this.lastCardTapEvent,
+      farePolicy: this.currentSave.tycoon.farePolicy,
+      stationSatisfaction: this.currentSave.tycoon.stationSatisfaction,
+      fleetCount: this.currentSave.tycoon.fleetCount,
+      servedStations: Array.from(this.servedStations),
+      lastStopEval: this.lastStopEval,
+      passengersWaiting: 42 + ((nextIdx * 17) % 68),
+      passengersOnboard: this.passengersOnboard,
+      comfortPercent: Math.round(this.comfortScore),
+      activeAnnouncement: this.activeAnnouncement,
+      hornActive: this.hornActive,
+      pantographSpark: this.sparkLight.intensity > 0.5,
+      isSoftwareGl: this.isSoftwareGl,
+      missionTitleEn: this.activeMission ? this.activeMission.titleEn : 'Free Drive',
+      missionTitleBn: this.activeMission ? this.activeMission.titleBn : 'ফ্রি ড্রাইভ',
+      isFreeDrive: !this.activeMission,
+      errorBanner: this.errorBanner,
+    };
+    this.callbacks.onHudUpdate(snap);
+  }
+
+  private getNearestStationIndex(z: number): number {
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < STATIONS.length; i++) {
+      const d = Math.abs(z - STATIONS[i].distanceM);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  private getNextStationIndex(): number {
+    for (let i = this.startStationIndex; i <= this.endStationIndex; i++) {
+      if (!this.servedStations.has(i) && STATIONS[i].distanceM >= this.zMeters - 25) {
+        return i;
+      }
+    }
+    return this.endStationIndex;
+  }
+
+  private showWarning(msg: string): void {
+    this.errorBanner = msg;
+    this.errorBannerTimer = 2.4;
+  }
+
+  // ---- PUBLIC CONTROLS ----
+
+  public startMission(mission: MissionDef): void {
+    this.audio.unlock();
+    this.activeMission = mission;
+    this.startStationIndex = mission.startStationIndex;
+    this.endStationIndex = mission.endStationIndex;
+    this.clockBaseMinutes = Math.round(mission.timeOfDayHour * 60);
+    this.scheduledArrivalSec = mission.targetDurationSec;
+    this.applyWeather(mission.weather);
+    this.wipersOn = mission.weather === 'monsoon';
+    this.headlightsOn = mission.weather === 'night' || mission.weather === 'monsoon' || mission.weather === 'sunset';
+    this.resetDriveState();
+    this.screen = 'playing';
+    this.pushHudSnapshot(true);
+  }
+
+  public startFreeDrive(startStationIdx: number, weather: WeatherPreset): void {
+    this.audio.unlock();
+    this.activeMission = null;
+    this.startStationIndex = Math.max(0, Math.min(STATIONS.length - 2, startStationIdx));
+    this.endStationIndex = STATIONS.length - 1;
+    this.clockBaseMinutes = weather === 'night' ? 21 * 60 : weather === 'sunset' ? 17 * 60 + 20 : 8 * 60 + 15;
+    this.scheduledArrivalSec = Math.max(120, (this.endStationIndex - this.startStationIndex) * 78);
+    this.applyWeather(weather);
+    this.wipersOn = weather === 'monsoon';
+    this.headlightsOn = weather === 'night' || weather === 'monsoon' || weather === 'sunset';
+    this.resetDriveState();
+    this.screen = 'playing';
+    this.pushHudSnapshot(true);
+  }
+
+  public startQuickDrive(): void {
+    const nextMission = MISSIONS.find((m) => !this.currentSave.completedMissions.includes(m.id)) ?? MISSIONS[0];
+    this.startMission(nextMission);
+  }
+
+  private resetDriveState(): void {
+    this.zMeters = STATIONS[this.startStationIndex].distanceM;
+    this.speedMs = 0;
+    this.notch = 0;
+    this.casualThrottle = 0;
+    this.direction = 'FWD';
+    this.eBrakeActive = false;
+    this.doorsOpen = false;
+    this.doorProgress = 0;
+    this.boardingProgress = 0;
+    this.runElapsedSec = 0;
+    this.sessionTaka = 0;
+    this.sessionFareTaka = 0;
+    this.sessionAncillaryTaka = 0;
+    this.sessionOperatingCostTaka = 0;
+    this.sessionRapidPassCount = 0;
+    this.sessionSjtCount = 0;
+    this.lastCardTapEvent = null;
+    this.servedStations = new Set([this.startStationIndex]); // Start station already boarded
+    this.stopErrors = [];
+    this.perfectStops = 0;
+    this.overspeedSeconds = 0;
+    this.lastStopEval = null;
+    this.announcedApproachIdx = -1;
+    this.announcedNextIdx = -1;
+    this.announcedWelcome = false;
+    this.announcedEBrake = false;
+    this.atoEnabled = false;
+    this.atoDwellTimer = 0;
+    this.passengersOnboard = 128 + this.startStationIndex * 18;
+    this.totalPassengersCarried = this.passengersOnboard;
+    this.comfortScore = 100;
+    this.lastAccelMs2 = 0;
+    this.headlightMode = this.weather === 'night' || this.weather === 'monsoon' ? 2 : this.weather === 'sunset' ? 1 : 1;
+    this.headlightsOn = this.headlightMode > 0;
+    this.oncomingZ = this.zMeters + 460;
+    this.oncomingWhooshPlayed = false;
+    this.errorBanner = null;
+    this.cameraMode = 'cab';
+    this.lastCameraMode = 'cab';
+    this.smoothCamOffset.set(0, 2.98, 8.28);
+    this.smoothLookOffset.set(0, 2.26, 72);
+    this.updateCorridorGeometry(this.zMeters, true);
+    this.updateTrainTransform(0);
+    this.updateCamera(0.016);
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.screen === 'playing' && paused) {
+      this.screen = 'paused';
+      this.audio.setHorn(false);
+    } else if (this.screen === 'paused' && !paused) {
+      this.screen = 'playing';
+    }
+    this.pushHudSnapshot(true);
+  }
+
+  public returnToMenu(): void {
+    this.screen = 'menu';
+    this.atoEnabled = false;
+    this.speedMs = 0;
+    this.audio.setHorn(false);
+    this.zMeters = STATIONS[0].distanceM;
+    this.updateCorridorGeometry(this.zMeters, true);
+    this.updateTrainTransform(0);
+    this.pushHudSnapshot(true);
+  }
+
+  public setNotch(notch: NotchValue): void {
+    this.audio.unlock();
+    if (this.atoEnabled) this.atoEnabled = false;
+    const clamped = Math.max(-4, Math.min(4, Math.round(notch))) as NotchValue;
+    if (clamped !== this.notch) {
+      this.notch = clamped;
+      this.audio.playNotchClick(clamped);
+      this.pushHudSnapshot(true);
+    }
+  }
+
+  public stepNotch(delta: number): void {
+    this.setNotch((this.notch + delta) as NotchValue);
+  }
+
+  public setCasualThrottle(val: number): void {
+    this.audio.unlock();
+    if (this.atoEnabled) this.atoEnabled = false;
+    this.casualThrottle = THREE.MathUtils.clamp(val, -1, 1);
+    this.pushHudSnapshot(true);
+  }
+
+  public toggleAto(): void {
+    this.audio.unlock();
+    this.atoEnabled = !this.atoEnabled;
+    this.audio.playNotchClick(this.atoEnabled ? 3 : -1);
+    if (this.atoEnabled) {
+      this.showWarning('ATO Autopilot Enabled — CBTC Driving');
+    }
+    this.pushHudSnapshot(true);
+  }
+
+  public toggleDirection(): void {
+    if (Math.abs(this.speedMs) > 0.5) {
+      this.showWarning('Stop train before changing direction');
+      return;
+    }
+    this.direction = this.direction === 'FWD' ? 'REV' : 'FWD';
+    this.audio.playNotchClick(0);
+    this.pushHudSnapshot(true);
+  }
+
+  public setEBrake(active: boolean): void {
+    this.audio.unlock();
+    if (active && !this.eBrakeActive) {
+      this.atoEnabled = false;
+      this.audio.playBrakeHiss(0.65);
+    }
+    this.eBrakeActive = active;
+    this.pushHudSnapshot(true);
+  }
+
+  public toggleDoors(): void {
+    this.audio.unlock();
+    if (Math.abs(this.speedMs) > 0.6) {
+      this.showWarning('Stop completely before opening doors');
+      return;
+    }
+    const nearIdx = this.getNearestStationIndex(this.zMeters);
+    if (!this.doorsOpen && Math.abs(this.zMeters - STATIONS[nearIdx].distanceM) > 22) {
+      this.showWarning('Align inside station PSD zone to open doors');
+      return;
+    }
+    const wasOpen = this.doorsOpen;
+    this.doorsOpen = !this.doorsOpen;
+    this.boardingProgress = this.doorsOpen ? 0.01 : 0;
+    this.audio.playDoorChime(this.doorsOpen);
+    if (wasOpen && !this.doorsOpen) {
+      this.audio.announceDoorClosing();
+    }
+    this.pushHudSnapshot(true);
+  }
+
+  public triggerManualAnnouncement(): void {
+    this.audio.unlock();
+    const nextIdx = this.getNextStationIndex();
+    const st = STATIONS[nextIdx] ?? STATIONS[STATIONS.length - 1];
+    this.audio.announceStation(st, this.distanceToNextMCheck(nextIdx) < 260, nextIdx === this.endStationIndex);
+  }
+
+  private distanceToNextMCheck(idx: number): number {
+    return Math.abs(STATIONS[idx].distanceM - this.zMeters);
+  }
+
+  public setHorn(active: boolean): void {
+    this.hornActive = active;
+    this.audio.setHorn(active);
+    this.pushHudSnapshot(true);
+  }
+
+  public setCameraMode(mode: CameraMode): void {
+    this.cameraMode = mode;
+    this.pushHudSnapshot(true);
+  }
+
+  public cycleCamera(): void {
+    const order: CameraMode[] = ['cab', 'desk', 'chase', 'drone', 'platform', 'nose'];
+    const idx = (order.indexOf(this.cameraMode) + 1) % order.length;
+    this.setCameraMode(order[idx]);
+  }
+
+  public toggleHeadlights(): void {
+    this.headlightMode = ((this.headlightMode + 1) % 3) as HeadlightMode;
+    this.headlightsOn = this.headlightMode > 0;
+    this.audio.playNotchClick(this.headlightMode);
+    this.pushHudSnapshot(true);
+  }
+
+  public toggleCabinLights(): void {
+    this.cabinLightsOn = !this.cabinLightsOn;
+    this.audio.playNotchClick(this.cabinLightsOn ? 2 : -1);
+    this.pushHudSnapshot(true);
+  }
+
+  public toggleWipers(): void {
+    this.wipersOn = !this.wipersOn;
+    this.audio.playNotchClick(1);
+    this.pushHudSnapshot(true);
+  }
+
+  public applyWeather(preset: WeatherPreset): void {
+    this.weather = preset;
+    const meta = WEATHER_META[preset];
+    this.fog.color.set(meta.fogHex);
+    this.fog.density = meta.fogDensity;
+    (this.skyDome.material as THREE.MeshBasicMaterial).map = this.skyTextures[preset];
+    (this.skyDome.material as THREE.MeshBasicMaterial).needsUpdate = true;
+
+    if (preset === 'morning') {
+      this.sunLight.color.setHex(0xfff4da);
+      this.sunLight.intensity = 2.35;
+      this.hemiLight.color.setHex(0xd4ecff);
+      this.hemiLight.groundColor.setHex(0x4b5c49);
+      this.hemiLight.intensity = 0.9;
+      this.rimLight.intensity = 0.45;
+      this.buildingMat.emissiveIntensity = 0.0;
+      this.windowEmissiveMat.emissiveIntensity = 0.14;
+      this.renderer.toneMappingExposure = 1.08;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.0;
+    } else if (preset === 'sunset') {
+      this.sunLight.color.setHex(0xffb16e);
+      this.sunLight.intensity = 2.1;
+      this.hemiLight.color.setHex(0xffb68a);
+      this.hemiLight.groundColor.setHex(0x3a2e38);
+      this.hemiLight.intensity = 0.72;
+      this.rimLight.color.setHex(0x9a77c7);
+      this.rimLight.intensity = 0.55;
+      this.buildingMat.emissiveIntensity = 0.45;
+      this.windowEmissiveMat.emissiveIntensity = 0.55;
+      this.renderer.toneMappingExposure = 1.05;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.8;
+    } else if (preset === 'night') {
+      this.sunLight.color.setHex(0x7ca2d6);
+      this.sunLight.intensity = 0.42;
+      this.hemiLight.color.setHex(0x28436e);
+      this.hemiLight.groundColor.setHex(0x111722);
+      this.hemiLight.intensity = 0.42;
+      this.rimLight.color.setHex(0x3c6999);
+      this.rimLight.intensity = 0.35;
+      this.buildingMat.emissiveIntensity = 1.18;
+      this.windowEmissiveMat.emissiveIntensity = 1.25;
+      this.renderer.toneMappingExposure = 1.18;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.65;
+    } else {
+      // Monsoon rain
+      this.sunLight.color.setHex(0xb4cad6);
+      this.sunLight.intensity = 0.88;
+      this.hemiLight.color.setHex(0x5d7685);
+      this.hemiLight.groundColor.setHex(0x273138);
+      this.hemiLight.intensity = 0.65;
+      this.rimLight.intensity = 0.32;
+      this.buildingMat.emissiveIntensity = 0.78;
+      this.windowEmissiveMat.emissiveIntensity = 0.82;
+      this.renderer.toneMappingExposure = 1.0;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.35;
+    }
+    this.pushHudSnapshot(true);
+  }
+
+  public applyLivery(livery: LiveryDef): void {
+    this.bodyMat.color.set(livery.bodyHex);
+    this.bodyMat.metalness = livery.metalness;
+    this.bodyMat.roughness = livery.roughness;
+    this.primaryStripeMat.color.set(livery.primaryStripeHex);
+    this.accentStripeMat.color.set(livery.accentStripeHex);
+    this.roofMat.color.set(livery.roofHex);
+    this.cabFrameMat.color.set(livery.cabFrameHex);
+  }
+
+  public syncSave(save: PlayerSave): void {
+    this.currentSave = save;
+    this.controlMode = save.settings.controlMode;
+    this.audio.setConfig(
+      save.settings.muted,
+      save.settings.volume,
+      save.settings.announcements,
+      save.settings.announcementLang ?? 'both'
+    );
+    this.applyLivery(getLiveryById(save.equippedLivery));
+  }
+
+  private handleResize = (): void => {
+    if (this.disposed) return;
+    const w = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.lastTime = performance.now();
+    this.scheduleNextFrame();
+  };
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    window.clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.audio.dispose();
+    this.cabCluster?.dispose();
+    this.texturesToDispose.forEach((t) => t.dispose());
+    this.geometriesToDispose.forEach((g) => g.dispose());
+    this.materialsToDispose.forEach((m) => m.dispose());
+    this.renderer.dispose();
+    if (this.mountEl.contains(this.renderer.domElement)) {
+      this.mountEl.removeChild(this.renderer.domElement);
+    }
+  }
+}

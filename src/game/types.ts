@@ -1,0 +1,233 @@
+export type WeatherPreset = 'morning' | 'sunset' | 'night' | 'monsoon';
+
+export type CameraMode = 'cab' | 'desk' | 'chase' | 'drone' | 'platform' | 'nose';
+
+export type ControlMode = 'pro' | 'casual';
+
+export type DirectionMode = 'FWD' | 'REV';
+
+export type NotchValue = -4 | -3 | -2 | -1 | 0 | 1 | 2 | 3 | 4;
+
+export type AppScreen = 'menu' | 'playing' | 'paused' | 'results';
+
+export type MenuTab = 'home' | 'missions' | 'freedrive' | 'tycoon' | 'challenges' | 'garage' | 'settings';
+
+export type FarePolicy = 'economy' | 'standard' | 'peak';
+
+export type LiveryId = 'mrt_classic' | 'bijoy_heritage' | 'night_express' | 'monsoon_silver';
+
+export interface StationDef {
+  index: number;
+  id: string;
+  nameEn: string;
+  nameBn: string;
+  code: string;
+  distanceM: number; // Cumulative position along 20.1 km line (0 .. 20100)
+  platformLengthM: number;
+  landmark: string;
+  curveRadius: number;
+  speedLimitKmh: number;
+  side: 'left' | 'right' | 'center';
+}
+
+export interface MissionDef {
+  id: string;
+  number: number;
+  titleEn: string;
+  titleBn: string;
+  description: string;
+  startStationIndex: number;
+  endStationIndex: number;
+  weather: WeatherPreset;
+  timeOfDayHour: number;
+  targetDurationSec: number;
+  rewardTaka: number;
+  xpReward: number;
+  difficulty: 'Easy' | 'Medium' | 'Hard' | 'Expert';
+  express?: boolean; // Optional skip pattern or tight schedule
+}
+
+export interface LiveryDef {
+  id: LiveryId;
+  name: string;
+  subtitle: string;
+  price: number;
+  bodyHex: string;
+  primaryStripeHex: string;
+  accentStripeHex: string;
+  roofHex: string;
+  cabFrameHex: string;
+  metalness: number;
+  roughness: number;
+}
+
+export interface UpgradeState {
+  braking: number; // 1..5
+  acceleration: number; // 1..5
+  headlights: number; // 1..5
+}
+
+export interface TycoonState {
+  fleetCount: number; // 1..8 active 6-car trainsets
+  afcGateLevel: number; // 1..5 Smart Card gate speed & MRT Pass adoption
+  escalatorLevel: number; // 1..5 Faster passenger flow & satisfaction
+  retailShopLevel: number; // 1..5 Station coffee/retail kiosk income
+  adScreenLevel: number; // 1..5 Digital signage advertising income
+  farePolicy: FarePolicy;
+  stationSatisfaction: number; // 0..100
+  rapidPassRiders: number;
+  sjtRiders: number;
+  totalFareRevenue: number;
+  totalOperatingCost: number;
+  totalAncillaryRevenue: number;
+  unclaimedDispatchTaka: number;
+  lastDispatchTickMs: number;
+}
+
+export interface CardTapEvent {
+  stationNameEn: string;
+  stationNameBn: string;
+  rapidPassCount: number;
+  sjtCount: number;
+  exitedCount: number;
+  avgFareTaka: number;
+  fareRevenueTaka: number;
+  ancillaryTaka: number;
+  operatingCostTaka: number;
+}
+
+export interface DailyChallengeDef {
+  id: string;
+  title: string;
+  description: string;
+  target: number;
+  rewardTaka: number;
+  metric: 'precision_stops' | 'stations_completed' | 'rain_km' | 'on_time_stops';
+}
+
+export type AnnouncementLang = 'both' | 'bn' | 'en';
+
+export type HeadlightMode = 0 | 1 | 2; // 0=Off, 1=Low Beam, 2=High Beam
+
+export interface AnnouncementItem {
+  id: number;
+  kind: 'welcome' | 'door_closing' | 'next_station' | 'arriving' | 'terminus' | 'ebrake' | 'manual';
+  textBn: string;
+  textEn: string;
+}
+
+export interface PlayerSave {
+  walletTaka: number;
+  xp: number;
+  completedMissions: string[];
+  ownedLiveries: LiveryId[];
+  equippedLivery: LiveryId;
+  upgrades: UpgradeState;
+  tycoon: TycoonState;
+  bestStops: number;
+  totalKm: number;
+  totalStationsStopped: number;
+  precisionStopsCount: number;
+  rainKm: number;
+  onTimeStopsCount: number;
+  claimedChallenges: string[];
+  settings: {
+    controlMode: ControlMode;
+    muted: boolean;
+    volume: number;
+    announcements: boolean;
+    announcementLang: AnnouncementLang;
+    showSpeedGuide: boolean;
+    defaultWeather: WeatherPreset;
+  };
+}
+
+export interface StopEvaluation {
+  stationNameEn: string;
+  stationNameBn: string;
+  errorM: number; // abs meters from stop marker
+  signedErrorM: number; // + overshoot, - undershoot
+  grade: 'PERFECT' | 'GOOD' | 'OK' | 'MISSED';
+  bonusTaka: number;
+  onTimeDeltaSec: number; // negative = early, positive = late
+}
+
+export interface RunResultSummary {
+  missionTitleEn: string;
+  missionTitleBn: string;
+  isFreeDrive: boolean;
+  stationsServed: number;
+  totalStationsToServe: number;
+  distanceKm: number;
+  elapsedSec: number;
+  scheduleDeltaSec: number;
+  avgStopErrorM: number;
+  perfectStops: number;
+  overspeedSeconds: number;
+  comfortPercent: number;
+  passengersCarried: number;
+  rapidPassUsed: number;
+  sjtUsed: number;
+  fareRevenueTaka: number;
+  ancillaryRevenueTaka: number;
+  operatingCostTaka: number;
+  earnedTaka: number;
+  earnedXp: number;
+  rating: 'S' | 'A' | 'B' | 'C';
+  bonusBreakdown: Array<{ label: string; amount: number }>;
+}
+
+export interface HudSnapshot {
+  screen: AppScreen;
+  zMeters: number;
+  speedKmh: number;
+  speedLimitKmh: number;
+  notch: NotchValue;
+  casualThrottle: number;
+  direction: DirectionMode;
+  eBrakeActive: boolean;
+  atoEnabled: boolean;
+  doorsOpen: boolean;
+  doorProgress: number; // 0 closed .. 1 open
+  boardingProgress: number; // 0..1 when doors open at station
+  headlightsOn: boolean;
+  headlightMode: HeadlightMode;
+  cabinLightsOn: boolean;
+  wipersOn: boolean;
+  cameraMode: CameraMode;
+  weather: WeatherPreset;
+  currentStationIndex: number;
+  nextStationIndex: number;
+  endStationIndex: number;
+  startStationIndex: number;
+  distanceToNextM: number;
+  inStationZone: boolean;
+  stopErrorM: number | null;
+  readyToDepart: boolean;
+  clockText: string;
+  scheduleDeltaSec: number;
+  isOverspeeding: boolean;
+  sessionTaka: number;
+  sessionFareTaka: number;
+  sessionAncillaryTaka: number;
+  sessionOperatingCostTaka: number;
+  sessionRapidPassCount: number;
+  sessionSjtCount: number;
+  lastCardTapEvent: CardTapEvent | null;
+  farePolicy: FarePolicy;
+  stationSatisfaction: number;
+  fleetCount: number;
+  servedStations: number[];
+  lastStopEval: StopEvaluation | null;
+  passengersWaiting: number;
+  passengersOnboard: number;
+  comfortPercent: number;
+  activeAnnouncement: AnnouncementItem | null;
+  hornActive: boolean;
+  pantographSpark: boolean;
+  isSoftwareGl: boolean;
+  missionTitleEn: string;
+  missionTitleBn: string;
+  isFreeDrive: boolean;
+  errorBanner: string | null;
+}
