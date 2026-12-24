@@ -37,6 +37,7 @@ import type {
   CardTapEvent,
   ControlMode,
   DirectionMode,
+  DriverTask,
   HeadlightMode,
   HudSnapshot,
   LiveryDef,
@@ -219,10 +220,30 @@ export class DhakaMetroEngine {
     red: THREE.MeshBasicMaterial;
   }> = [];
 
-  // Smooth train-local camera offset state (eliminates world-space lag jitter!)
+  // Passenger Coach Interior Walkthrough (Car 2)
+  private passengerCoachInteriorGroup!: THREE.Group;
+  private coachExtBody!: THREE.Mesh;
+  private coachStandingPassengers: Array<{ group: THREE.Group; phase: number; baseX: number }> = [];
+  private cabinWalkZ = 0; // -7.5 .. +7.5 meters inside coach
+
+  // Smooth train-local camera offset + interactive 360° touch/mouse free-look & zoom
   private smoothCamOffset = new THREE.Vector3(0, 3.0, 8.25);
   private smoothLookOffset = new THREE.Vector3(0, 2.38, 68);
   private lastCameraMode: CameraMode = 'cab';
+  private lookYaw = 0; // Radians: left/right drag
+  private lookPitch = 0; // Radians: up/down drag
+  private orbitZoom = 1.0; // Exterior zoom multiplier (0.55..1.85)
+  private isDraggingCam = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private lastPinchDist = 0;
+  private activePointers = new Map<number, { x: number; y: number }>();
+
+  // In-drive dynamic driver tasks
+  private driverTasks: DriverTask[] = [];
+  private taskToast: { title: string; rewardTaka: number } | null = null;
+  private taskToastTimer = 0;
+  private safeSpeedTimer = 0;
 
   // Simulation state (isolated from React renders)
   private screen: AppScreen = 'menu';
@@ -332,8 +353,15 @@ export class DhakaMetroEngine {
     this.pushHudSnapshot(true);
 
     window.addEventListener('resize', this.handleResize);
-    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
-    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
+    const canvas = this.renderer.domElement;
+    canvas.style.touchAction = 'none';
+    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    canvas.addEventListener('pointermove', this.handlePointerMove);
+    canvas.addEventListener('pointerup', this.handlePointerUp);
+    canvas.addEventListener('pointercancel', this.handlePointerUp);
+    canvas.addEventListener('wheel', this.handleWheel, { passive: false });
+    canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -1239,6 +1267,10 @@ export class DhakaMetroEngine {
       body.castShadow = !this.isSoftwareGl;
       body.receiveShadow = true;
       car.add(body);
+      if (i === 1) {
+        this.coachExtBody = body;
+        this.buildPassengerCoachInterior(car);
+      }
 
       // Roof shell + rooftop HVAC pods
       const roof = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.38, bodyLen + 0.1), this.roofMat);
@@ -1510,6 +1542,229 @@ export class DhakaMetroEngine {
 
     this.cabInteriorGroup = cab;
     leadCar.add(cab);
+  }
+
+  /** Detailed interactive 3D Dhaka MRT Line-6 Passenger Coach Interior (Car 2) */
+  private buildPassengerCoachInterior(coachCar: THREE.Group): void {
+    const g = new THREE.Group();
+    const len = CAR_LENGTH_M - 0.35;
+
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0x9aa4a6, roughness: 0.72, metalness: 0.08 });
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0xe6ecea, roughness: 0.55, metalness: 0.1 });
+    const ceilingMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f4, roughness: 0.65 });
+    const ledMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0xeffcf6,
+      emissiveIntensity: 1.15,
+      roughness: 0.18,
+    });
+    const benchBlueMat = new THREE.MeshStandardMaterial({ color: 0x1d70b8, roughness: 0.42, metalness: 0.12 });
+    const benchGreenMat = new THREE.MeshStandardMaterial({ color: 0x008c45, roughness: 0.4, metalness: 0.12 });
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0xd9e2e5, roughness: 0.22, metalness: 0.92 });
+    const strapMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.55 });
+    const winGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x9bd2e0,
+      transparent: true,
+      opacity: 0.18,
+      roughness: 0.06,
+      metalness: 0.2,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const yellowLineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+    const routeStripMat = new THREE.MeshStandardMaterial({
+      color: 0x0b2e22,
+      emissive: 0x10b981,
+      emissiveIntensity: 0.5,
+      roughness: 0.25,
+    });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0x8c5a3c, roughness: 0.72 });
+    const hairMat = new THREE.MeshStandardMaterial({ color: 0x1a1512, roughness: 0.85 });
+    const pantMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+    const shirtPalette = [0x0ea5e9, 0xd946ef, 0xf97316, 0x10b981, 0xe11d48, 0xfacc15, 0x6366f1, 0xf8fafc, 0x14b8a6];
+
+    this.materialsToDispose.push(
+      floorMat,
+      wallMat,
+      ceilingMat,
+      ledMat,
+      benchBlueMat,
+      benchGreenMat,
+      poleMat,
+      strapMat,
+      winGlassMat,
+      yellowLineMat,
+      routeStripMat,
+      skinMat,
+      hairMat,
+      pantMat
+    );
+
+    // Anti-slip floor & yellow doorway strips
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(2.86, 0.14, len), floorMat);
+    floor.position.set(0, 1.06, 0);
+    g.add(floor);
+    [-4.6, 0, 4.6].forEach((dz) => {
+      const ys = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.02, 1.4), yellowLineMat);
+      ys.position.set(1.25, 1.14, dz);
+      const ysL = ys.clone();
+      ysL.position.x = -1.25;
+      g.add(ys, ysL);
+    });
+
+    // Ceiling & bright fluorescent LED light strips
+    const ceiling = new THREE.Mesh(new THREE.BoxGeometry(2.84, 0.16, len), ceilingMat);
+    ceiling.position.set(0, 3.88, 0);
+    g.add(ceiling);
+    [-0.65, 0.65].forEach((lx) => {
+      const led = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.06, len - 0.8), ledMat);
+      led.position.set(lx, 3.78, 0);
+      g.add(led);
+    });
+
+    // Lower side walls + upper header + transparent panoramic side windows
+    [-1.4, 1.4].forEach((wx) => {
+      const lowWall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.15, len), wallMat);
+      lowWall.position.set(wx, 1.68, 0);
+      const topWall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.56, len), wallMat);
+      topWall.position.set(wx, 3.55, 0);
+      const glass = new THREE.Mesh(new THREE.PlaneGeometry(len, 1.05), winGlassMat);
+      glass.rotation.y = wx > 0 ? -Math.PI / 2 : Math.PI / 2;
+      glass.position.set(wx - Math.sign(wx) * 0.02, 2.76, 0);
+      // Digital route strip above doors
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 1.65), routeStripMat);
+      strip.position.set(wx - Math.sign(wx) * 0.07, 3.45, 0);
+      g.add(lowWall, topWall, glass, strip);
+    });
+
+    // Front & rear gangway bulkheads with glass pass-through window
+    [-len / 2, len / 2].forEach((bz) => {
+      const bhL = new THREE.Mesh(new THREE.BoxGeometry(0.85, 2.75, 0.12), wallMat);
+      bhL.position.set(-0.96, 2.48, bz);
+      const bhR = bhL.clone();
+      bhR.position.x = 0.96;
+      const bhTop = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.65, 0.12), wallMat);
+      bhTop.position.set(0, 3.52, bz);
+      g.add(bhL, bhR, bhTop);
+    });
+
+    // Iconic Dhaka MRT Longitudinal Benches (Green Priority + Blue Standard)
+    const benchZones = [
+      { z: -6.9, l: 3.1, mat: benchGreenMat },
+      { z: -2.3, l: 2.8, mat: benchBlueMat },
+      { z: 2.3, l: 2.8, mat: benchBlueMat },
+      { z: 6.9, l: 3.1, mat: benchGreenMat },
+    ];
+    benchZones.forEach((bz) => {
+      [-1.08, 1.08].forEach((bx) => {
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.12, bz.l), bz.mat);
+        seat.position.set(bx, 1.56, bz.z);
+        const back = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.55, bz.l), bz.mat);
+        back.position.set(bx + Math.sign(bx) * 0.22, 1.88, bz.z);
+        g.add(seat, back);
+      });
+    });
+
+    // Vertical stainless-steel grab poles + horizontal overhead grab rails + straps
+    const poleGeo = new THREE.CylinderGeometry(0.025, 0.025, 2.66, 8);
+    [-6.9, -2.3, 0, 2.3, 6.9].forEach((pz) => {
+      if (pz === 0) {
+        const centerPole = new THREE.Mesh(poleGeo, poleMat);
+        centerPole.position.set(0, 2.46, pz);
+        g.add(centerPole);
+      } else {
+        [-0.75, 0.75].forEach((px) => {
+          const pole = new THREE.Mesh(poleGeo, poleMat);
+          pole.position.set(px, 2.46, pz);
+          g.add(pole);
+        });
+      }
+    });
+    [-0.72, 0.72].forEach((rx) => {
+      const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, len - 1.2, 8), poleMat);
+      rail.rotation.x = Math.PI / 2;
+      rail.position.set(rx, 3.18, 0);
+      g.add(rail);
+      for (let sz = -7.2; sz <= 7.2; sz += 1.8) {
+        const strap = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.24, 0.12), strapMat);
+        strap.position.set(rx, 2.98, sz);
+        g.add(strap);
+      }
+    });
+
+    // Helper to build a seated or standing passenger inside the coach
+    const makePassenger = (shirtHex: number, seated: boolean): THREE.Group => {
+      const p = new THREE.Group();
+      const sMat = new THREE.MeshStandardMaterial({ color: shirtHex, roughness: 0.72 });
+      this.materialsToDispose.push(sMat);
+      if (seated) {
+        const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.18, 0.36), pantMat);
+        thigh.position.set(0, 0.44, 0.12);
+        const shin = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.42, 0.18), pantMat);
+        shin.position.set(0, 0.22, 0.24);
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.56, 0.24), sMat);
+        torso.position.set(0, 0.78, 0);
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.145, 10, 10), skinMat);
+        head.position.set(0, 1.22, 0);
+        const hair = new THREE.Mesh(new THREE.SphereGeometry(0.15, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.55), hairMat);
+        hair.position.set(0, 1.24, -0.01);
+        p.add(thigh, shin, torso, head, hair);
+      } else {
+        const legs = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.78, 0.22), pantMat);
+        legs.position.y = 0.39;
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.62, 0.25), sMat);
+        torso.position.y = 1.08;
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 10, 10), skinMat);
+        head.position.y = 1.54;
+        const hair = new THREE.Mesh(new THREE.SphereGeometry(0.155, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.55), hairMat);
+        hair.position.set(0, 1.56, -0.01);
+        p.add(legs, torso, head, hair);
+      }
+      return p;
+    };
+
+    // 10 Seated passengers facing across the aisle
+    const seatCoords = [
+      [-1.06, -7.6, Math.PI / 2],
+      [-1.06, -6.2, Math.PI / 2],
+      [1.06, -7.1, -Math.PI / 2],
+      [-1.06, -2.5, Math.PI / 2],
+      [1.06, -2.9, -Math.PI / 2],
+      [1.06, -1.7, -Math.PI / 2],
+      [-1.06, 2.2, Math.PI / 2],
+      [1.06, 2.6, -Math.PI / 2],
+      [-1.06, 6.4, Math.PI / 2],
+      [1.06, 7.2, -Math.PI / 2],
+    ];
+    seatCoords.forEach(([x, z, rotY], idx) => {
+      const sp = makePassenger(shirtPalette[idx % shirtPalette.length], true);
+      sp.position.set(x, 1.18, z);
+      sp.rotation.y = rotY;
+      g.add(sp);
+    });
+
+    // 8 Standing passengers holding poles/straps (gently sway with train physics!)
+    const standCoords = [
+      [-0.45, -5.0],
+      [0.48, -3.7],
+      [-0.42, -0.9],
+      [0.46, 0.7],
+      [-0.46, 3.8],
+      [0.42, 4.9],
+      [-0.44, 7.9],
+      [0.48, -7.9],
+    ];
+    standCoords.forEach(([x, z], idx) => {
+      const stp = makePassenger(shirtPalette[(idx + 4) % shirtPalette.length], false);
+      stp.position.set(x, 1.14, z);
+      stp.rotation.y = x < 0 ? Math.PI / 2 : -Math.PI / 2;
+      g.add(stp);
+      this.coachStandingPassengers.push({ group: stp, phase: idx * 1.1, baseX: x });
+    });
+
+    g.visible = false;
+    this.passengerCoachInteriorGroup = g;
+    coachCar.add(g);
   }
 
   private buildOncomingTrainAndSignals(): void {
@@ -2089,6 +2344,22 @@ export class DhakaMetroEngine {
     if (this.wiperExtLeft) this.wiperExtLeft.visible = !showCab;
     if (this.wiperExtRight) this.wiperExtRight.visible = !showCab;
 
+    // Show rich passenger coach interior & hide Car 2 solid outer box during 'cabin' walkthrough
+    const showCabin = this.cameraMode === 'cabin' && this.screen !== 'menu';
+    if (this.passengerCoachInteriorGroup) {
+      this.passengerCoachInteriorGroup.visible = showCabin;
+    }
+    if (this.coachExtBody) {
+      this.coachExtBody.visible = !showCabin;
+    }
+    if (showCabin) {
+      const sway = THREE.MathUtils.clamp(this.lastAccelMs2 * 0.045, -0.06, 0.06);
+      for (const sp of this.coachStandingPassengers) {
+        const gentle = Math.sin(this.simTimeSec * 2.1 + sp.phase) * (Math.abs(this.speedMs) > 1 ? 0.025 : 0.006);
+        sp.group.rotation.z = sway + gentle;
+      }
+    }
+
     // Smooth master controller lever rotation across B4..N..P4
     const effectiveInput = this.eBrakeActive
       ? -1.25
@@ -2229,12 +2500,14 @@ export class DhakaMetroEngine {
 
   private updateCamera(dt: number): void {
     const leadCarGroup = this.trainCars[0]?.group;
+    const coachCarGroup = this.trainCars[1]?.group;
     if (!leadCarGroup) return;
     leadCarGroup.updateMatrixWorld(true);
 
     // Gentle speed-based FOV cue (only update projection matrix when actually changed)
     const speedFrac = Math.min(1, Math.abs(this.speedMs * 3.6) / 90);
-    const targetFov = this.cameraMode === 'cab' ? 62 + speedFrac * 4.5 : 56 + speedFrac * 4;
+    const baseFov = this.cameraMode === 'cabin' ? 74 : this.cameraMode === 'cab' ? 62 : 56;
+    const targetFov = baseFov + speedFrac * 3.8;
     const nextFov = THREE.MathUtils.damp(this.camera.fov, targetFov, 4, dt);
     if (Math.abs(nextFov - this.camera.fov) > 0.02) {
       this.camera.fov = nextFov;
@@ -2242,7 +2515,6 @@ export class DhakaMetroEngine {
     }
 
     if (this.screen === 'menu') {
-      // Silky live showcase camera panning gently alongside the stationary MRT train
       const pan = Math.sin(this.simTimeSec * 0.22) * 14;
       _vA.set(17 + Math.cos(this.simTimeSec * 0.15) * 6, 8.2, 22 + pan * 0.6);
       _vB.set(-1.5, 2.6, -14);
@@ -2255,47 +2527,125 @@ export class DhakaMetroEngine {
       return;
     }
 
-    // Desired camera offset in LEAD CAR LOCAL SPACE — completely eliminates world-space lag jitter!
-    if (this.cameraMode === 'cab') {
-      _targetCamPos.set(0.0, 2.98, 8.28);
-      _targetLookAt.set(0.0, 2.26, 72);
-    } else if (this.cameraMode === 'desk') {
-      // Dedicated close-up view of the interactive 3D control desk (levers, digital cluster, E-brake)
-      _targetCamPos.set(0.28, 2.54, 7.62);
-      _targetLookAt.set(-0.08, 1.38, 10.65);
-    } else if (this.cameraMode === 'chase') {
-      _targetCamPos.set(11.2, 8.6, -24.0);
-      _targetLookAt.set(0.0, 2.6, 26.0);
-    } else if (this.cameraMode === 'drone') {
-      _targetCamPos.set(36.0, 26.0, -24.0);
-      _targetLookAt.set(-1.0, 2.0, -8.0);
-    } else if (this.cameraMode === 'nose') {
-      // Low dramatic rail-hugging front bumper angle
-      _targetCamPos.set(0.0, 1.15, 11.4);
-      _targetLookAt.set(0.0, 1.25, 95.0);
-    } else {
-      // Platform walk angle watching train glide past PSDs & glowing AFC Smart Card gates
-      _targetCamPos.set(7.4, 3.25, 26.0);
-      _targetLookAt.set(0.0, 2.6, -8.0);
+    // PASSENGER COACH INTERIOR WALKTHROUGH (free 360° look + walk forward/back inside Car 2!)
+    if (this.cameraMode === 'cabin' && coachCarGroup) {
+      coachCarGroup.updateMatrixWorld(true);
+      _vA.set(0.0, 2.58, this.cabinWalkZ);
+      const lookDist = 8.0;
+      const cosP = Math.cos(this.lookPitch);
+      // Default looking backward down the coach (toward passengers) so interior greets you immediately
+      const yaw = Math.PI + this.lookYaw;
+      _vB.set(
+        Math.sin(yaw) * cosP * lookDist,
+        2.58 + Math.sin(this.lookPitch) * lookDist,
+        this.cabinWalkZ + Math.cos(yaw) * cosP * lookDist
+      );
+      coachCarGroup.localToWorld(_vA);
+      coachCarGroup.localToWorld(_vB);
+      this.camera.position.copy(_vA);
+      this.camera.lookAt(_vB);
+      this.sunLight.position.set(coachCarGroup.position.x + 55, 92, coachCarGroup.position.z + 38);
+      this.sunLight.target.position.set(coachCarGroup.position.x, VIADUCT_HEIGHT_M, coachCarGroup.position.z);
+      this.lastCameraMode = this.cameraMode;
+      return;
     }
 
-    // Snap immediately when entering/exiting rigid interior or nose cams so view is crisp on frame 1
-    const isRigidCam = this.cameraMode === 'cab' || this.cameraMode === 'desk' || this.cameraMode === 'nose';
-    const wasRigidCam = this.lastCameraMode === 'cab' || this.lastCameraMode === 'desk' || this.lastCameraMode === 'nose';
-    if (isRigidCam || wasRigidCam) {
+    // First-person free-look inside Cab / Control Desk
+    if (this.cameraMode === 'cab' || this.cameraMode === 'desk') {
+      if (this.cameraMode === 'cab') {
+        _vA.set(0.0, 2.98, 8.28);
+        const lookDist = 60.0;
+        const cosP = Math.cos(this.lookPitch - 0.012);
+        _vB.set(
+          Math.sin(this.lookYaw) * cosP * lookDist,
+          2.98 + Math.sin(this.lookPitch - 0.012) * lookDist,
+          8.28 + Math.cos(this.lookYaw) * cosP * lookDist
+        );
+      } else {
+        // Desk view
+        _vA.set(0.28, 2.54, 7.62);
+        const cosP = Math.cos(this.lookPitch - 0.36);
+        _vB.set(
+          0.28 + Math.sin(this.lookYaw - 0.1) * cosP * 3.2,
+          2.54 + Math.sin(this.lookPitch - 0.36) * 3.2,
+          7.62 + Math.cos(this.lookYaw - 0.1) * cosP * 3.2
+        );
+      }
+      leadCarGroup.localToWorld(_vA);
+      leadCarGroup.localToWorld(_vB);
+      this.camera.position.copy(_vA);
+      this.camera.lookAt(_vB);
+      this.sunLight.position.set(leadCarGroup.position.x + 55, 92, leadCarGroup.position.z + 38);
+      this.sunLight.target.position.set(leadCarGroup.position.x, VIADUCT_HEIGHT_M, leadCarGroup.position.z);
+      this.lastCameraMode = this.cameraMode;
+      return;
+    }
+
+    // Exterior camera presets with FULL 360° interactive touch/mouse orbit + pinch/wheel zoom!
+    let baseRadius = 26.5;
+    let baseYaw = 0.43;
+    let baseElev = 0.24;
+    let targetZ = 0.0;
+    let targetY = 2.6;
+
+    if (this.cameraMode === 'chase') {
+      baseRadius = 26.0;
+      baseYaw = Math.PI + 0.42; // 3/4 rear
+      baseElev = 0.24;
+      targetZ = 4.0;
+    } else if (this.cameraMode === 'drone') {
+      baseRadius = 46.0;
+      baseYaw = Math.PI + 0.96;
+      baseElev = 0.56;
+      targetZ = -10.0;
+    } else if (this.cameraMode === 'nose') {
+      baseRadius = 3.2;
+      baseYaw = 0.0;
+      baseElev = 0.02;
+      targetZ = 10.5;
+      targetY = 1.25;
+      if (Math.abs(this.lookYaw) < 0.02 && Math.abs(this.lookPitch) < 0.02) {
+        _vA.set(0.0, 1.18, 11.4);
+        _vB.set(0.0, 1.25, 95.0);
+        leadCarGroup.localToWorld(_vA);
+        leadCarGroup.localToWorld(_vB);
+        this.camera.position.copy(_vA);
+        this.camera.lookAt(_vB);
+        this.lastCameraMode = this.cameraMode;
+        return;
+      }
+    } else {
+      // Platform side angle watching train glide past PSDs & AFC smart card gates
+      baseRadius = 18.0;
+      baseYaw = 0.34;
+      baseElev = 0.14;
+      targetZ = 8.0;
+    }
+
+    const r = baseRadius * this.orbitZoom;
+    const yaw = baseYaw + this.lookYaw;
+    const elev = THREE.MathUtils.clamp(baseElev + this.lookPitch, -0.18, 1.32);
+
+    _targetCamPos.set(
+      Math.sin(yaw) * Math.cos(elev) * r,
+      targetY + Math.sin(elev) * r,
+      targetZ + Math.cos(yaw) * Math.cos(elev) * r
+    );
+    _targetLookAt.set(0.0, targetY, targetZ);
+
+    if (this.lastCameraMode !== this.cameraMode || this.isDraggingCam) {
       this.smoothCamOffset.copy(_targetCamPos);
       this.smoothLookOffset.copy(_targetLookAt);
     } else {
-      this.smoothCamOffset.x = THREE.MathUtils.damp(this.smoothCamOffset.x, _targetCamPos.x, 7, dt);
-      this.smoothCamOffset.y = THREE.MathUtils.damp(this.smoothCamOffset.y, _targetCamPos.y, 7, dt);
-      this.smoothCamOffset.z = THREE.MathUtils.damp(this.smoothCamOffset.z, _targetCamPos.z, 7, dt);
-      this.smoothLookOffset.x = THREE.MathUtils.damp(this.smoothLookOffset.x, _targetLookAt.x, 7, dt);
-      this.smoothLookOffset.y = THREE.MathUtils.damp(this.smoothLookOffset.y, _targetLookAt.y, 7, dt);
-      this.smoothLookOffset.z = THREE.MathUtils.damp(this.smoothLookOffset.z, _targetLookAt.z, 7, dt);
+      this.smoothCamOffset.x = THREE.MathUtils.damp(this.smoothCamOffset.x, _targetCamPos.x, 9, dt);
+      this.smoothCamOffset.y = THREE.MathUtils.damp(this.smoothCamOffset.y, _targetCamPos.y, 9, dt);
+      this.smoothCamOffset.z = THREE.MathUtils.damp(this.smoothCamOffset.z, _targetCamPos.z, 9, dt);
+      this.smoothLookOffset.x = THREE.MathUtils.damp(this.smoothLookOffset.x, _targetLookAt.x, 9, dt);
+      this.smoothLookOffset.y = THREE.MathUtils.damp(this.smoothLookOffset.y, _targetLookAt.y, 9, dt);
+      this.smoothLookOffset.z = THREE.MathUtils.damp(this.smoothLookOffset.z, _targetLookAt.z, 9, dt);
     }
     this.lastCameraMode = this.cameraMode;
 
-    // Transform local offset rigidly into world space — ZERO random shake, ZERO frame lag!
     _vA.copy(this.smoothCamOffset);
     _vB.copy(this.smoothLookOffset);
     leadCarGroup.localToWorld(_vA);
@@ -2504,15 +2854,54 @@ export class DhakaMetroEngine {
       }
     }
 
+    // Track live in-drive driver mini-missions/tasks
+    if (this.taskToastTimer > 0) {
+      this.taskToastTimer -= dt;
+      if (this.taskToastTimer <= 0) this.taskToast = null;
+    }
+    this.updateTaskProgress('smooth_start', Math.min(45, Math.round(speedKmh)));
+    if (speedKmh > 10 && speedKmh <= limitKmh + 1) {
+      this.safeSpeedTimer += dt;
+      this.updateTaskProgress('safe_speed', Math.min(25, Math.floor(this.safeSpeedTimer)));
+    }
+
     // Update procedural audio engine
     this.audio.update(
       speedKmh,
       rawInput,
       this.eBrakeActive,
       this.weather === 'monsoon',
-      this.cameraMode === 'cab',
+      this.cameraMode === 'cab' || this.cameraMode === 'desk' || this.cameraMode === 'cabin',
       true
     );
+  }
+
+  private initDriverTasks(): void {
+    this.safeSpeedTimer = 0;
+    this.taskToast = null;
+    this.taskToastTimer = 0;
+    this.driverTasks = [
+      { id: 'smooth_start', title: 'Reach 45 km/h smoothly', titleBn: '৪৫ কিমি/ঘণ্টা গতি', rewardTaka: 200, progress: 0, target: 45, completed: false },
+      { id: 'safe_speed', title: 'Stay under limit for 25s', titleBn: 'নিরাপদ গতি ২৫ সেকেন্ড', rewardTaka: 300, progress: 0, target: 25, completed: false },
+      { id: 'horn_alert', title: 'Sound MRT Horn once', titleBn: 'হর্ন বাজান', rewardTaka: 150, progress: 0, target: 1, completed: false },
+      { id: 'pa_announce', title: 'Play Passenger PA', titleBn: 'ঘোষণা দিন', rewardTaka: 180, progress: 0, target: 1, completed: false },
+      { id: 'passenger_check', title: 'Inspect Passenger Cabin', titleBn: 'যাত্রীদের কামরা দেখুন', rewardTaka: 250, progress: 0, target: 1, completed: false },
+      { id: 'precision_stop', title: 'Stop within ±1.5m of PSD', titleBn: 'নিখুঁত স্টপ (±১.৫ মি.)', rewardTaka: 500, progress: 0, target: 1, completed: false },
+    ];
+  }
+
+  private updateTaskProgress(id: string, value: number): void {
+    const task = this.driverTasks.find((t) => t.id === id);
+    if (!task || task.completed) return;
+    task.progress = Math.max(task.progress, Math.min(task.target, value));
+    if (task.progress >= task.target) {
+      task.completed = true;
+      this.sessionTaka += task.rewardTaka;
+      this.taskToast = { title: task.title, rewardTaka: task.rewardTaka };
+      this.taskToastTimer = 3.2;
+      this.audio.playTaskCompleteChime();
+      this.pushHudSnapshot(true);
+    }
   }
 
   private evaluateAndServeStation(stationIndex: number): void {
@@ -2535,6 +2924,10 @@ export class DhakaMetroEngine {
     } else {
       grade = 'MISSED';
       bonusTaka = 60;
+    }
+
+    if (absErr <= 1.5) {
+      this.updateTaskProgress('precision_stop', 1);
     }
 
     const totalStops = Math.max(1, this.endStationIndex - this.startStationIndex);
@@ -2831,6 +3224,10 @@ export class DhakaMetroEngine {
       missionTitleBn: this.activeMission ? this.activeMission.titleBn : 'ফ্রি ড্রাইভ',
       isFreeDrive: !this.activeMission,
       errorBanner: this.errorBanner,
+      cameraLookOffsetActive: Math.abs(this.lookYaw) > 0.04 || Math.abs(this.lookPitch) > 0.04 || Math.abs(this.orbitZoom - 1) > 0.06,
+      cabinWalkZ: this.cabinWalkZ,
+      driverTasks: this.driverTasks.map((t) => ({ ...t })),
+      taskToast: this.taskToast,
     };
     this.callbacks.onHudUpdate(snap);
   }
@@ -2939,6 +3336,11 @@ export class DhakaMetroEngine {
     this.errorBanner = null;
     this.cameraMode = 'cab';
     this.lastCameraMode = 'cab';
+    this.lookYaw = 0;
+    this.lookPitch = 0;
+    this.orbitZoom = 1.0;
+    this.cabinWalkZ = 0;
+    this.initDriverTasks();
     this.smoothCamOffset.set(0, 2.98, 8.28);
     this.smoothLookOffset.set(0, 2.26, 72);
     this.updateCorridorGeometry(this.zMeters, true);
@@ -3040,11 +3442,23 @@ export class DhakaMetroEngine {
     this.pushHudSnapshot(true);
   }
 
+  public setDirection(dir: DirectionMode): void {
+    if (this.direction === dir) return;
+    if (Math.abs(this.speedMs) > 0.5) {
+      this.showWarning('Stop train before changing gear direction');
+      return;
+    }
+    this.direction = dir;
+    this.audio.playNotchClick(dir === 'FWD' ? 2 : -2);
+    this.pushHudSnapshot(true);
+  }
+
   public triggerManualAnnouncement(): void {
     this.audio.unlock();
     const nextIdx = this.getNextStationIndex();
     const st = STATIONS[nextIdx] ?? STATIONS[STATIONS.length - 1];
     this.audio.announceStation(st, this.distanceToNextMCheck(nextIdx) < 260, nextIdx === this.endStationIndex);
+    this.updateTaskProgress('pa_announce', 1);
   }
 
   private distanceToNextMCheck(idx: number): number {
@@ -3054,16 +3468,37 @@ export class DhakaMetroEngine {
   public setHorn(active: boolean): void {
     this.hornActive = active;
     this.audio.setHorn(active);
+    if (active) {
+      this.updateTaskProgress('horn_alert', 1);
+    }
     this.pushHudSnapshot(true);
   }
 
   public setCameraMode(mode: CameraMode): void {
     this.cameraMode = mode;
+    this.lookYaw = 0;
+    this.lookPitch = 0;
+    this.orbitZoom = 1.0;
+    if (mode === 'cabin') {
+      this.updateTaskProgress('passenger_check', 1);
+    }
+    this.pushHudSnapshot(true);
+  }
+
+  public resetCameraLook(): void {
+    this.lookYaw = 0;
+    this.lookPitch = 0;
+    this.orbitZoom = 1.0;
+    this.pushHudSnapshot(true);
+  }
+
+  public walkCabin(deltaZ: number): void {
+    this.cabinWalkZ = THREE.MathUtils.clamp(this.cabinWalkZ + deltaZ, -7.8, 7.8);
     this.pushHudSnapshot(true);
   }
 
   public cycleCamera(): void {
-    const order: CameraMode[] = ['cab', 'desk', 'chase', 'drone', 'platform', 'nose'];
+    const order: CameraMode[] = ['cab', 'desk', 'cabin', 'chase', 'drone', 'platform', 'nose'];
     const idx = (order.indexOf(this.cameraMode) + 1) % order.length;
     this.setCameraMode(order[idx]);
   }
@@ -3097,51 +3532,51 @@ export class DhakaMetroEngine {
 
     if (preset === 'morning') {
       this.sunLight.color.setHex(0xfff4da);
-      this.sunLight.intensity = 2.35;
+      this.sunLight.intensity = 2.65;
       this.hemiLight.color.setHex(0xd4ecff);
       this.hemiLight.groundColor.setHex(0x4b5c49);
-      this.hemiLight.intensity = 0.9;
-      this.rimLight.intensity = 0.45;
+      this.hemiLight.intensity = 0.96;
+      this.rimLight.intensity = 0.55;
       this.buildingMat.emissiveIntensity = 0.0;
       this.windowEmissiveMat.emissiveIntensity = 0.14;
-      this.renderer.toneMappingExposure = 1.08;
+      this.renderer.toneMappingExposure = 1.12;
       (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.0;
     } else if (preset === 'sunset') {
       this.sunLight.color.setHex(0xffb16e);
-      this.sunLight.intensity = 2.1;
+      this.sunLight.intensity = 2.35;
       this.hemiLight.color.setHex(0xffb68a);
       this.hemiLight.groundColor.setHex(0x3a2e38);
-      this.hemiLight.intensity = 0.72;
+      this.hemiLight.intensity = 0.78;
       this.rimLight.color.setHex(0x9a77c7);
-      this.rimLight.intensity = 0.55;
-      this.buildingMat.emissiveIntensity = 0.45;
-      this.windowEmissiveMat.emissiveIntensity = 0.55;
-      this.renderer.toneMappingExposure = 1.05;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.8;
+      this.rimLight.intensity = 0.65;
+      this.buildingMat.emissiveIntensity = 0.52;
+      this.windowEmissiveMat.emissiveIntensity = 0.62;
+      this.renderer.toneMappingExposure = 1.09;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.9;
     } else if (preset === 'night') {
       this.sunLight.color.setHex(0x7ca2d6);
-      this.sunLight.intensity = 0.42;
+      this.sunLight.intensity = 0.48;
       this.hemiLight.color.setHex(0x28436e);
       this.hemiLight.groundColor.setHex(0x111722);
-      this.hemiLight.intensity = 0.42;
+      this.hemiLight.intensity = 0.46;
       this.rimLight.color.setHex(0x3c6999);
-      this.rimLight.intensity = 0.35;
-      this.buildingMat.emissiveIntensity = 1.18;
-      this.windowEmissiveMat.emissiveIntensity = 1.25;
-      this.renderer.toneMappingExposure = 1.18;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.65;
+      this.rimLight.intensity = 0.4;
+      this.buildingMat.emissiveIntensity = 1.28;
+      this.windowEmissiveMat.emissiveIntensity = 1.32;
+      this.renderer.toneMappingExposure = 1.24;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.85;
     } else {
       // Monsoon rain
       this.sunLight.color.setHex(0xb4cad6);
-      this.sunLight.intensity = 0.88;
+      this.sunLight.intensity = 0.98;
       this.hemiLight.color.setHex(0x5d7685);
       this.hemiLight.groundColor.setHex(0x273138);
-      this.hemiLight.intensity = 0.65;
-      this.rimLight.intensity = 0.32;
-      this.buildingMat.emissiveIntensity = 0.78;
-      this.windowEmissiveMat.emissiveIntensity = 0.82;
-      this.renderer.toneMappingExposure = 1.0;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.35;
+      this.hemiLight.intensity = 0.72;
+      this.rimLight.intensity = 0.38;
+      this.buildingMat.emissiveIntensity = 0.85;
+      this.windowEmissiveMat.emissiveIntensity = 0.88;
+      this.renderer.toneMappingExposure = 1.06;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.5;
     }
     this.pushHudSnapshot(true);
   }
@@ -3189,13 +3624,81 @@ export class DhakaMetroEngine {
     this.scheduleNextFrame();
   };
 
+  private handlePointerDown = (e: PointerEvent): void => {
+    if (this.screen === 'menu') return;
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.activePointers.size === 1) {
+      this.isDraggingCam = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+    } else if (this.activePointers.size === 2) {
+      const pts = Array.from(this.activePointers.values());
+      this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    }
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (this.screen === 'menu') return;
+    if (!this.activePointers.has(e.pointerId)) return;
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (this.activePointers.size === 2) {
+      const pts = Array.from(this.activePointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (this.lastPinchDist > 10 && dist > 10) {
+        const ratio = this.lastPinchDist / dist;
+        this.orbitZoom = THREE.MathUtils.clamp(this.orbitZoom * ratio, 0.55, 1.9);
+      }
+      this.lastPinchDist = dist;
+      return;
+    }
+
+    if (!this.isDraggingCam) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+
+    const sens = 0.0055;
+    if (this.cameraMode === 'cab' || this.cameraMode === 'desk') {
+      this.lookYaw = THREE.MathUtils.clamp(this.lookYaw - dx * sens, -1.9, 1.9);
+      this.lookPitch = THREE.MathUtils.clamp(this.lookPitch - dy * sens, -0.58, 0.62);
+    } else if (this.cameraMode === 'cabin') {
+      // Full 360° head turn inside passenger coach!
+      this.lookYaw -= dx * sens;
+      this.lookPitch = THREE.MathUtils.clamp(this.lookPitch - dy * sens, -0.6, 0.6);
+    } else {
+      // Full 360° exterior orbit around entire train!
+      this.lookYaw -= dx * sens * 1.15;
+      this.lookPitch = THREE.MathUtils.clamp(this.lookPitch + dy * sens, -0.35, 1.05);
+    }
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size < 2) this.lastPinchDist = 0;
+    if (this.activePointers.size === 0) this.isDraggingCam = false;
+  };
+
+  private handleWheel = (e: WheelEvent): void => {
+    if (this.screen === 'menu') return;
+    e.preventDefault();
+    this.orbitZoom = THREE.MathUtils.clamp(this.orbitZoom + e.deltaY * 0.001, 0.55, 1.9);
+  };
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);
-    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
-    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    canvas.removeEventListener('pointermove', this.handlePointerMove);
+    canvas.removeEventListener('pointerup', this.handlePointerUp);
+    canvas.removeEventListener('pointercancel', this.handlePointerUp);
+    canvas.removeEventListener('wheel', this.handleWheel);
+    canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.audio.dispose();
     this.cabCluster?.dispose();

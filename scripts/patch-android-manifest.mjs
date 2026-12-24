@@ -28,5 +28,11 @@ if (!xml.includes('android:exported=')) {
   xml = xml.replace(/<activity\b/, '<activity android:exported="true"');
 }
 
+// Required on Android 11+ (API 30+) so native TextToSpeech can bind to Google/Samsung TTS engines
+if (!xml.includes('android.intent.action.TTS_SERVICE')) {
+  const ttsQuery = `    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>\n`;
+  xml = xml.replace(/<\/manifest>/, `${ttsQuery}</manifest>`);
+}
+
 fs.writeFileSync(manifestPath, xml, 'utf8');
-console.log('Successfully updated AndroidManifest.xml with sensorLandscape orientation.');
+console.log('Updated AndroidManifest.xml with sensorLandscape and TTS_SERVICE query.');

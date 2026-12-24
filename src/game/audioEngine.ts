@@ -1,14 +1,14 @@
+import { Capacitor } from '@capacitor/core';
+import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import type { AnnouncementItem, AnnouncementLang, StationDef } from './types';
 
 /**
- * Procedural Web Audio + Studio-Grade Bilingual Female Metro PA Engine
- * for Dhaka MRT Line-6 Pro.
- *
- * Uses server-side synthesized female Bangla (Kore) & English (Zephyr) voices
- * routed through an authentic metro carriage/station PA acoustic chain
- * (bandpass + soft broadcast compressor + subtle spatial reverb tail).
- * Gracefully falls back to the device's best female SpeechSynthesis voice when offline
- * (e.g., standalone Capacitor Android APK builds without the Node server).
+ * Smooth CWR (Continuous Welded Rail) Web Audio + Native Android / Web Bilingual Female PA Engine.
+ * - Eliminates harsh "kot-kot" joint knocking so the MRT Line-6 train glides realistically.
+ * - Uses native Android Java TextToSpeech via @capacitor-community/text-to-speech inside APK builds
+ *   so Bangla + English announcements actually speak offline on Android phones.
+ * - Uses server-side female Bangla (Kore) & English (Zephyr) voices routed through a metro PA
+ *   reverb/compressor chain on web builds, with seamless female SpeechSynthesis fallback.
  */
 export class MetroAudioEngine {
   private ctx: AudioContext | null = null;
@@ -21,13 +21,13 @@ export class MetroAudioEngine {
   private paBufferCache = new Map<string, AudioBuffer>();
   private paInflightCache = new Map<string, Promise<AudioBuffer | null>>();
 
-  // Continuous traction inverter nodes (VVVF 3-stage harmonic whine)
+  // Continuous traction inverter nodes (smooth sinusoidal VVVF hum)
   private vvvfOsc1: OscillatorNode | null = null;
   private vvvfOsc2: OscillatorNode | null = null;
   private vvvfGain: GainNode | null = null;
   private vvvfFilter: BiquadFilterNode | null = null;
 
-  // Continuous rail rumble & ambient rain
+  // Smooth aerodynamic rail glide & ambient rain
   private rumbleGain: GainNode | null = null;
   private rumbleFilter: BiquadFilterNode | null = null;
   private rainGain: GainNode | null = null;
@@ -41,17 +41,21 @@ export class MetroAudioEngine {
   private noiseBuffer: AudioBuffer | null = null;
   private initialized = false;
   private muted = false;
-  private volume = 0.82;
+  private volume = 0.85;
   private announcementsEnabled = true;
   private announcementLang: AnnouncementLang = 'both';
   private serverTtsAvailable = true;
+  private readonly isNativeAndroid = Capacitor.isNativePlatform();
 
-  private lastClatterTime = 0;
+  private lastSoftSeamTime = 0;
   private wasBrakingHard = false;
   private paDucking = false;
 
-  // Bilingual PA voice queue state
+  // Voice caches (Web + Native)
   private voices: SpeechSynthesisVoice[] = [];
+  private nativeVoices: Array<{ lang: string; name: string; index: number }> = [];
+  private nativeVoicesLoaded = false;
+
   private announcementSeq = 0;
   private clearBannerTimer: number | null = null;
   private speakQueueTimer: number | null = null;
@@ -59,10 +63,59 @@ export class MetroAudioEngine {
 
   constructor() {
     this.initVoices();
+    if (this.isNativeAndroid) {
+      this.serverTtsAvailable = false; // Standalone APK uses native Android TextToSpeech directly!
+      void this.initNativeVoices();
+    }
   }
 
   public setAnnouncementListener(cb: (item: AnnouncementItem | null) => void): void {
     this.onAnnouncementCallback = cb;
+  }
+
+  private async initNativeVoices(): Promise<void> {
+    if (this.nativeVoicesLoaded) return;
+    try {
+      const res = await TextToSpeech.getSupportedVoices();
+      this.nativeVoices = (res.voices || []).map((v, index) => ({
+        lang: (v.lang || '').toLowerCase(),
+        name: (v.name || '').toLowerCase(),
+        index,
+      }));
+      this.nativeVoicesLoaded = true;
+    } catch {
+      this.nativeVoicesLoaded = false;
+    }
+  }
+
+  private pickNativeFemaleVoice(langPrefix: 'bn' | 'en'): { lang: string; voice?: number } | null {
+    const targetLang = langPrefix === 'bn' ? 'bn-BD' : 'en-GB';
+    if (!this.nativeVoices.length) {
+      return { lang: targetLang };
+    }
+    const femaleHints = ['female', 'woman', 'bn-bd-x-ban', 'en-gb-x-gba', 'en-gb-x-gbc', 'en-in-x-ena', 'en-in-x-enc', 'en-us-x-sfg', 'en-us-x-iog', 'samantha', 'zira', 'karen', 'neerja', 'nabanita', 'tanisha', 'priya'];
+    let best: { lang: string; name: string; index: number } | null = null;
+    let bestScore = -100;
+    for (const v of this.nativeVoices) {
+      if (langPrefix === 'bn' && !v.lang.startsWith('bn')) continue;
+      if (langPrefix === 'en' && !v.lang.startsWith('en')) continue;
+      let score = 0;
+      if (femaleHints.some((h) => v.name.includes(h))) score += 18;
+      if (/\b(male|pradeep|bashkar|david|george|rishi)\b/.test(v.name)) score -= 25;
+      if (langPrefix === 'bn' && v.lang === 'bn-bd') score += 12;
+      if (langPrefix === 'bn' && v.lang === 'bn-in') score += 8;
+      if (langPrefix === 'en' && v.lang === 'en-gb') score += 12;
+      if (langPrefix === 'en' && v.lang === 'en-in') score += 10;
+      if (langPrefix === 'en' && v.lang === 'en-us') score += 8;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    if (!best) {
+      return langPrefix === 'bn' ? { lang: 'bn-BD' } : { lang: 'en-GB' };
+    }
+    return { lang: best.lang, voice: best.index };
   }
 
   private initVoices(): void {
@@ -82,7 +135,6 @@ export class MetroAudioEngine {
     }
   }
 
-  /** Picks the clearest available female voice for offline SpeechSynthesis fallback. */
   private pickFemaleVoice(langPrefix: 'bn' | 'en'): SpeechSynthesisVoice | null {
     if (!this.voices.length) return null;
     const femaleHints = [
@@ -109,9 +161,13 @@ export class MetroAudioEngine {
       'kalpana',
       'neerja',
     ];
-    const scoreVoice = (v: SpeechSynthesisVoice): number => {
+    let best: SpeechSynthesisVoice | null = null;
+    let bestScore = -100;
+    for (const v of this.voices) {
       const name = v.name.toLowerCase();
       const lang = v.lang.toLowerCase();
+      if (langPrefix === 'bn' && !lang.startsWith('bn')) continue;
+      if (langPrefix === 'en' && !lang.startsWith('en')) continue;
       let score = 0;
       if (femaleHints.some((h) => name.includes(h))) score += 20;
       if (/\b(male|david|mark|george|rishi|pradeep|bashkar|man)\b/.test(name)) score -= 30;
@@ -119,43 +175,31 @@ export class MetroAudioEngine {
       if (langPrefix === 'bn') {
         if (lang === 'bn-bd') score += 15;
         else if (lang === 'bn-in') score += 12;
-        else if (lang.startsWith('bn')) score += 8;
-        else return -999;
       } else {
         if (lang === 'en-gb') score += 14;
         else if (lang === 'en-in') score += 12;
         else if (lang === 'en-us') score += 10;
-        else if (lang.startsWith('en')) score += 6;
-        else return -999;
       }
-      return score;
-    };
-
-    let best: SpeechSynthesisVoice | null = null;
-    let bestScore = -100;
-    for (const v of this.voices) {
-      const s = scoreVoice(v);
-      if (s > bestScore) {
-        bestScore = s;
+      if (score > bestScore) {
+        bestScore = score;
         best = v;
       }
     }
     return best;
   }
 
-  /** Creates a short, warm carriage/platform impulse response for authentic metro PA reverb. */
   private createMetroReverbImpulse(ctx: AudioContext): AudioBuffer {
-    const duration = 0.3;
+    const duration = 0.28;
     const length = Math.floor(ctx.sampleRate * duration);
     const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
       const data = impulse.getChannelData(ch);
       for (let i = 0; i < length; i++) {
         const t = i / length;
-        const env = Math.pow(1 - t, 2.8);
-        // Subtle early reflections inside a modern glass-and-steel metro coach
-        const early = i === Math.floor(ctx.sampleRate * 0.022) || i === Math.floor(ctx.sampleRate * 0.048) ? 0.5 : 0;
-        data[i] = ((Math.random() * 2 - 1) * 0.48 + early) * env;
+        const env = Math.pow(1 - t, 3.0);
+        const early =
+          i === Math.floor(ctx.sampleRate * 0.022) || i === Math.floor(ctx.sampleRate * 0.046) ? 0.45 : 0;
+        data[i] = ((Math.random() * 2 - 1) * 0.42 + early) * env;
       }
     }
     return impulse;
@@ -182,45 +226,32 @@ export class MetroAudioEngine {
       master.connect(ctx.destination);
       this.masterGain = master;
 
-      // Ambient bus ducks gracefully whenever female PA announcement plays
       const ambientBus = ctx.createGain();
       ambientBus.gain.value = 1.0;
       ambientBus.connect(master);
       this.ambientBusGain = ambientBus;
 
-      // Metro PA Acoustic Speaker Chain (bandpass + broadcast compressor + soft spatial reverb)
+      // Metro PA speaker chain
       const paInput = ctx.createGain();
       paInput.gain.value = 1.05;
-
       const paHighpass = ctx.createBiquadFilter();
       paHighpass.type = 'highpass';
       paHighpass.frequency.value = 210;
-      paHighpass.Q.value = 0.7;
-
       const paLowpass = ctx.createBiquadFilter();
       paLowpass.type = 'lowpass';
       paLowpass.frequency.value = 5400;
-      paLowpass.Q.value = 0.7;
-
       const paPresence = ctx.createBiquadFilter();
       paPresence.type = 'peaking';
       paPresence.frequency.value = 2200;
-      paPresence.gain.value = 2.4;
-      paPresence.Q.value = 1.2;
-
+      paPresence.gain.value = 2.2;
       const paComp = ctx.createDynamicsCompressor();
       paComp.threshold.value = -18;
-      paComp.knee.value = 14;
       paComp.ratio.value = 3.5;
-      paComp.attack.value = 0.008;
-      paComp.release.value = 0.14;
 
       const dryGain = ctx.createGain();
       dryGain.gain.value = 0.88;
-
       const wetGain = ctx.createGain();
-      wetGain.gain.value = 0.16;
-
+      wetGain.gain.value = 0.14;
       const convolver = ctx.createConvolver();
       convolver.buffer = this.createMetroReverbImpulse(ctx);
 
@@ -235,33 +266,43 @@ export class MetroAudioEngine {
       wetGain.connect(master);
       this.paInputGain = paInput;
 
+      // Smooth pink-ish noise buffer (avoids harsh crackling)
       const bufferSize = ctx.sampleRate * 2;
       const noiseBuf = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
       const output = noiseBuf.getChannelData(0);
+      let b0 = 0;
+      let b1 = 0;
       for (let i = 0; i < bufferSize; i++) {
-        output[i] = Math.random() * 2 - 1;
+        const white = Math.random() * 2 - 1;
+        b0 = 0.99 * b0 + white * 0.08;
+        b1 = 0.92 * b1 + white * 0.18;
+        output[i] = (b0 + b1) * 0.65;
       }
       this.noiseBuffer = noiseBuf;
 
-      // VVVF Traction Inverter
+      // Pure, silky VVVF sinusoidal traction hum (NO harsh buzzing/clicking!)
       const vvvfFilter = ctx.createBiquadFilter();
-      vvvfFilter.type = 'bandpass';
-      vvvfFilter.frequency.value = 320;
-      vvvfFilter.Q.value = 3.2;
+      vvvfFilter.type = 'lowpass';
+      vvvfFilter.frequency.value = 950;
+      vvvfFilter.Q.value = 0.9;
 
       const vvvfGain = ctx.createGain();
       vvvfGain.gain.value = 0.0;
 
       const osc1 = ctx.createOscillator();
-      osc1.type = 'triangle';
+      osc1.type = 'sine';
       osc1.frequency.value = 180;
 
       const osc2 = ctx.createOscillator();
       osc2.type = 'sine';
       osc2.frequency.value = 360;
 
+      const osc2SubGain = ctx.createGain();
+      osc2SubGain.gain.value = 0.28;
+
       osc1.connect(vvvfFilter);
-      osc2.connect(vvvfFilter);
+      osc2.connect(osc2SubGain);
+      osc2SubGain.connect(vvvfFilter);
       vvvfFilter.connect(vvvfGain);
       vvvfGain.connect(ambientBus);
 
@@ -273,14 +314,14 @@ export class MetroAudioEngine {
       this.vvvfFilter = vvvfFilter;
       this.vvvfGain = vvvfGain;
 
-      // Rail rolling rumble
+      // Smooth Continuous Welded Rail wind/rolling glide (filtered pink noise)
       const rumbleSource = ctx.createBufferSource();
       rumbleSource.buffer = noiseBuf;
       rumbleSource.loop = true;
 
       const rumbleFilter = ctx.createBiquadFilter();
       rumbleFilter.type = 'lowpass';
-      rumbleFilter.frequency.value = 120;
+      rumbleFilter.frequency.value = 115;
 
       const rumbleGain = ctx.createGain();
       rumbleGain.gain.value = 0;
@@ -300,8 +341,8 @@ export class MetroAudioEngine {
 
       const rainFilter = ctx.createBiquadFilter();
       rainFilter.type = 'bandpass';
-      rainFilter.frequency.value = 1900;
-      rainFilter.Q.value = 0.65;
+      rainFilter.frequency.value = 1450;
+      rainFilter.Q.value = 0.5;
 
       const rainGain = ctx.createGain();
       rainGain.gain.value = 0;
@@ -320,7 +361,7 @@ export class MetroAudioEngine {
 
       const hornFilter = ctx.createBiquadFilter();
       hornFilter.type = 'lowpass';
-      hornFilter.frequency.value = 1250;
+      hornFilter.frequency.value = 1100;
 
       const hornOsc1 = ctx.createOscillator();
       hornOsc1.type = 'sawtooth';
@@ -369,7 +410,7 @@ export class MetroAudioEngine {
   private setDucking(active: boolean): void {
     this.paDucking = active;
     if (this.ambientBusGain && this.ctx) {
-      this.ambientBusGain.gain.setTargetAtTime(active ? 0.36 : 1.0, this.ctx.currentTime, active ? 0.12 : 0.35);
+      this.ambientBusGain.gain.setTargetAtTime(active ? 0.28 : 1.0, this.ctx.currentTime, active ? 0.12 : 0.35);
     }
   }
 
@@ -388,6 +429,9 @@ export class MetroAudioEngine {
       }
       this.activePaSource = null;
     }
+    if (this.isNativeAndroid) {
+      void TextToSpeech.stop().catch(() => {});
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -403,7 +447,7 @@ export class MetroAudioEngine {
     throttleForce: number,
     eBrake: boolean,
     isRaining: boolean,
-    inCab: boolean,
+    inInterior: boolean,
     isPlaying: boolean
   ): void {
     if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
@@ -417,51 +461,49 @@ export class MetroAudioEngine {
       return;
     }
 
-    const cabDamp = inCab ? 0.62 : 1.0;
+    const cabDamp = inInterior ? 0.56 : 0.92;
 
-    // 1. Authentic VVVF inverter stepped pitch curve
-    let vvvfFreq = 180;
-    if (absSpeed < 12) {
-      vvvfFreq = 175 + absSpeed * 14;
-    } else if (absSpeed < 24) {
-      vvvfFreq = 340 + (absSpeed - 12) * 24;
-    } else if (absSpeed < 40) {
-      vvvfFreq = 620 - (absSpeed - 24) * 8 + ((absSpeed - 24) % 4) * 18;
+    // 1. Silky Japanese-style VVVF inverter harmonic glide (ZERO harsh buzz!)
+    let vvvfFreq = 165;
+    if (absSpeed < 16) {
+      vvvfFreq = 165 + absSpeed * 9.5;
+    } else if (absSpeed < 34) {
+      vvvfFreq = 315 + (absSpeed - 16) * 14;
     } else {
-      vvvfFreq = 420 + (absSpeed - 40) * 12;
+      vvvfFreq = 565 + Math.min(280, (absSpeed - 34) * 5.2);
     }
 
-    const effort = Math.max(Math.abs(throttleForce), eBrake ? 1 : 0);
-    const vvvfTarget = absSpeed > 0.4 ? Math.min(0.095, (0.015 + effort * 0.068) * cabDamp) : 0;
-    this.vvvfOsc1?.frequency.setTargetAtTime(vvvfFreq, now, 0.06);
-    this.vvvfOsc2?.frequency.setTargetAtTime(vvvfFreq * 1.5, now, 0.06);
-    this.vvvfFilter?.frequency.setTargetAtTime(Math.min(2600, vvvfFreq * 1.8), now, 0.06);
-    this.vvvfGain?.gain.setTargetAtTime(vvvfTarget, now, 0.08);
+    const effort = Math.max(Math.abs(throttleForce), eBrake ? 0.8 : 0);
+    const vvvfTarget = absSpeed > 0.6 ? Math.min(0.055, (0.01 + effort * 0.036) * cabDamp) : 0;
+    this.vvvfOsc1?.frequency.setTargetAtTime(vvvfFreq, now, 0.09);
+    this.vvvfOsc2?.frequency.setTargetAtTime(vvvfFreq * 1.498, now, 0.09);
+    this.vvvfFilter?.frequency.setTargetAtTime(Math.min(1400, vvvfFreq * 1.65), now, 0.1);
+    this.vvvfGain?.gain.setTargetAtTime(vvvfTarget, now, 0.12);
 
-    // 2. Rolling rail rumble
-    const rumbleTarget = Math.min(0.15, (absSpeed / 90) * 0.13 * cabDamp);
-    this.rumbleFilter?.frequency.setTargetAtTime(90 + absSpeed * 3.0, now, 0.1);
-    this.rumbleGain?.gain.setTargetAtTime(rumbleTarget, now, 0.1);
+    // 2. Smooth Continuous Welded Rail rolling air-glide
+    const rumbleTarget = absSpeed > 0.5 ? Math.min(0.14, (absSpeed / 90) * 0.12 * cabDamp) : 0;
+    this.rumbleFilter?.frequency.setTargetAtTime(85 + absSpeed * 2.1, now, 0.15);
+    this.rumbleGain?.gain.setTargetAtTime(rumbleTarget, now, 0.15);
 
-    // 3. Soft rhythmic rail joint clatter
-    if (absSpeed > 8 && !this.paDucking) {
-      const interval = Math.max(0.28, 16.0 / Math.max(absSpeed, 8));
-      if (now - this.lastClatterTime >= interval) {
-        this.lastClatterTime = now;
-        this.triggerClatter(Math.min(1, absSpeed / 85) * cabDamp);
+    // 3. Occasional very soft low cushioned expansion-joint pulse (NO kot-kot knocking!)
+    if (absSpeed > 32 && !this.paDucking) {
+      const interval = Math.max(1.35, 62.0 / Math.max(absSpeed, 32));
+      if (now - this.lastSoftSeamTime >= interval) {
+        this.lastSoftSeamTime = now;
+        this.triggerSoftExpansionHum(Math.min(1, absSpeed / 90) * cabDamp);
       }
     }
 
     // 4. Pneumatic brake hiss edge
-    const brakingHard = (throttleForce < -0.55 || eBrake) && absSpeed > 2;
+    const brakingHard = (throttleForce < -0.58 || eBrake) && absSpeed > 3;
     if (brakingHard && !this.wasBrakingHard) {
-      this.playBrakeHiss(eBrake ? 0.55 : 0.24);
+      this.playBrakeHiss(eBrake ? 0.42 : 0.18);
     }
     this.wasBrakingHard = brakingHard;
 
     // 5. Monsoon rain ambience
-    const rainTarget = isRaining ? (inCab ? 0.06 : 0.11) : 0;
-    this.rainFilter?.frequency.setTargetAtTime(inCab ? 1200 : 2100, now, 0.2);
+    const rainTarget = isRaining ? (inInterior ? 0.05 : 0.095) : 0;
+    this.rainFilter?.frequency.setTargetAtTime(inInterior ? 980 : 1650, now, 0.25);
     this.rainGain?.gain.setTargetAtTime(rainTarget, now, 0.25);
   }
 
@@ -476,11 +518,10 @@ export class MetroAudioEngine {
     }
   }
 
-  /** Contactless MRT Pass / Rapid Pass AFC gate confirmation beep */
   public playCardTapBeep(isRapidPass = true): void {
     if (!this.ctx || !this.masterGain || this.muted || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
-    const notes = isRapidPass ? [1174.66, 1567.98] : [987.77]; // Crisp D6-G6 chime
+    const notes = isRapidPass ? [1174.66, 1567.98] : [987.77];
     notes.forEach((freq, idx) => {
       if (!this.ctx || !this.masterGain) return;
       const osc = this.ctx.createOscillator();
@@ -488,12 +529,32 @@ export class MetroAudioEngine {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, now + idx * 0.075);
       gain.gain.setValueAtTime(0.001, now + idx * 0.075);
-      gain.gain.linearRampToValueAtTime(0.055, now + idx * 0.075 + 0.008);
+      gain.gain.linearRampToValueAtTime(0.045, now + idx * 0.075 + 0.008);
       gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.075 + 0.09);
       osc.connect(gain);
       gain.connect(this.masterGain);
       osc.start(now + idx * 0.075);
       osc.stop(now + idx * 0.075 + 0.1);
+    });
+  }
+
+  public playTaskCompleteChime(): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    [587.33, 880, 1174.66].forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.09);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.09);
+      gain.gain.linearRampToValueAtTime(0.09, now + idx * 0.09 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.09 + 0.35);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now + idx * 0.09);
+      osc.stop(now + idx * 0.09 + 0.38);
     });
   }
 
@@ -509,7 +570,7 @@ export class MetroAudioEngine {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, now + i * 0.16);
       gain.gain.setValueAtTime(0.001, now + i * 0.16);
-      gain.gain.linearRampToValueAtTime(0.14, now + i * 0.16 + 0.02);
+      gain.gain.linearRampToValueAtTime(0.13, now + i * 0.16 + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.16 + 0.36);
       osc.connect(gain);
       gain.connect(this.masterGain);
@@ -518,26 +579,25 @@ export class MetroAudioEngine {
     });
   }
 
-  /** Authentic soft 4-note Dhaka MRT-style PA attention chime routed through PA reverb */
   public playPaChime(): void {
     this.unlock();
     if (!this.ctx || !this.masterGain || this.muted) return;
     const target = this.paInputGain ?? this.masterGain;
     const now = this.ctx.currentTime;
-    const notes = [523.25, 659.25, 783.99, 1046.5]; // Warm rising major C5-E5-G5-C6 chime
+    const notes = [523.25, 659.25, 783.99, 1046.5];
     notes.forEach((freq, i) => {
       if (!this.ctx) return;
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.16);
-      gain.gain.setValueAtTime(0.001, now + i * 0.16);
-      gain.gain.linearRampToValueAtTime(0.12, now + i * 0.16 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.16 + 0.52);
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.15);
+      gain.gain.setValueAtTime(0.001, now + i * 0.15);
+      gain.gain.linearRampToValueAtTime(0.11, now + i * 0.15 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.15 + 0.52);
       osc.connect(gain);
       gain.connect(target);
-      osc.start(now + i * 0.16);
-      osc.stop(now + i * 0.16 + 0.56);
+      osc.start(now + i * 0.15);
+      osc.stop(now + i * 0.15 + 0.56);
     });
   }
 
@@ -549,13 +609,13 @@ export class MetroAudioEngine {
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(900, now);
-    filter.frequency.exponentialRampToValueAtTime(220, now + 1.15);
-    filter.Q.value = 1.1;
+    filter.frequency.setValueAtTime(680, now);
+    filter.frequency.exponentialRampToValueAtTime(170, now + 1.15);
+    filter.Q.value = 0.85;
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.16, now + 0.25);
+    gain.gain.linearRampToValueAtTime(0.12, now + 0.28);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
 
     src.connect(filter);
@@ -571,18 +631,18 @@ export class MetroAudioEngine {
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(220 + pitchOffset * 18, now);
-    osc.frequency.exponentialRampToValueAtTime(75, now + 0.045);
-    gain.gain.setValueAtTime(0.08, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(210 + pitchOffset * 16, now);
+    osc.frequency.exponentialRampToValueAtTime(95, now + 0.04);
+    gain.gain.setValueAtTime(0.055, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
     osc.connect(gain);
     gain.connect(this.masterGain);
     osc.start(now);
-    osc.stop(now + 0.055);
+    osc.stop(now + 0.05);
   }
 
-  public playBrakeHiss(intensity = 0.35): void {
+  public playBrakeHiss(intensity = 0.28): void {
     if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
@@ -590,40 +650,40 @@ export class MetroAudioEngine {
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'highpass';
-    filter.frequency.value = 1800;
+    filter.frequency.value = 1600;
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.1 * intensity, now + 0.04);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.55 + intensity * 0.4);
+    gain.gain.linearRampToValueAtTime(0.08 * intensity, now + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45 + intensity * 0.35);
 
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.ambientBusGain);
     src.start(now);
-    src.stop(now + 1.05);
+    src.stop(now + 0.9);
   }
 
   public playSparkCrack(): void {
+    // Keep very subtle so it never sounds like harsh popping
     if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.value = 4200;
-    filter.Q.value = 2.0;
+    filter.frequency.value = 3200;
+    filter.Q.value = 1.6;
     const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.045, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    gain.gain.setValueAtTime(0.018, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.ambientBusGain);
     src.start(now);
-    src.stop(now + 0.07);
+    src.stop(now + 0.05);
   }
 
-  /** Fetches and caches studio-quality female WAV announcement from /api/announce. */
   private async fetchPaAudioBuffer(
     text: string,
     lang: 'bn' | 'en',
@@ -656,7 +716,6 @@ export class MetroAudioEngine {
         this.paBufferCache.set(cacheKey, decoded);
         return decoded;
       } catch {
-        // Offline or standalone Capacitor APK without server backend
         return null;
       } finally {
         this.paInflightCache.delete(cacheKey);
@@ -667,7 +726,46 @@ export class MetroAudioEngine {
     return promise;
   }
 
-  /** Fallback female SpeechSynthesis playback used strictly when /api/announce is unreachable. */
+  /** Native Android Java TextToSpeech playback (works offline inside standalone APK!). */
+  private async speakNativeAndroid(text: string, lang: 'bn' | 'en'): Promise<boolean> {
+    try {
+      await this.initNativeVoices();
+      const picked = this.pickNativeFemaleVoice(lang);
+      const targetLang = picked?.lang ?? (lang === 'bn' ? 'bn-BD' : 'en-GB');
+      // If Bangla pack isn't installed on phone & we're in 'both' mode, check support safely
+      if (lang === 'bn' && this.announcementLang === 'both') {
+        try {
+          const check = await TextToSpeech.isLanguageSupported({ lang: targetLang });
+          if (!check.supported) {
+            const alt = await TextToSpeech.isLanguageSupported({ lang: 'bn-IN' });
+            if (!alt.supported) return false;
+            await TextToSpeech.speak({
+              text,
+              lang: 'bn-IN',
+              rate: 0.92,
+              pitch: 1.08,
+              volume: Math.max(0.2, Math.min(1, this.volume)),
+            });
+            return true;
+          }
+        } catch {
+          // Proceed to try speaking directly
+        }
+      }
+      await TextToSpeech.speak({
+        text,
+        lang: targetLang,
+        voice: picked?.voice,
+        rate: lang === 'bn' ? 0.92 : 0.94,
+        pitch: 1.08,
+        volume: Math.max(0.2, Math.min(1, this.volume)),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private speakFallbackFemale(text: string, lang: 'bn' | 'en', onDone: () => void): void {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       onDone();
@@ -683,7 +781,7 @@ export class MetroAudioEngine {
       utter.lang = lang === 'bn' ? voice?.lang || 'bn-BD' : voice?.lang || 'en-GB';
       if (voice) utter.voice = voice;
       utter.rate = lang === 'bn' ? 0.92 : 0.95;
-      utter.pitch = 1.08; // Gentle, warmer female register
+      utter.pitch = 1.08;
       utter.volume = Math.min(1, this.volume * 0.95);
       utter.onend = onDone;
       utter.onerror = onDone;
@@ -693,10 +791,6 @@ export class MetroAudioEngine {
     }
   }
 
-  /**
-   * Plays an authentic Dhaka MRT Line-6 female bilingual announcement:
-   * 4-note PA chime → Bangla female voice (Kore) → short breath pause → English female voice (Zephyr).
-   */
   public triggerAnnouncement(
     kind: AnnouncementItem['kind'],
     textBn: string,
@@ -711,7 +805,6 @@ export class MetroAudioEngine {
       textEn,
     };
 
-    // Immediately show live LED PA ticker banner
     this.onAnnouncementCallback?.(item);
     if (this.clearBannerTimer) window.clearTimeout(this.clearBannerTimer);
     this.clearBannerTimer = window.setTimeout(() => {
@@ -735,7 +828,30 @@ export class MetroAudioEngine {
       queue.push({ text: textEn, lang: 'en' });
     }
 
-    // Begin prefetching all segments in parallel right as the chime rings!
+    // Native Android APK path — real device TextToSpeech engine, zero server needed!
+    if (this.isNativeAndroid) {
+      const runNative = async (idx: number) => {
+        if (seq !== this.announcementSeq || this.muted || !this.announcementsEnabled || idx >= queue.length) {
+          this.setDucking(false);
+          return;
+        }
+        const entry = queue[idx];
+        const ok = await this.speakNativeAndroid(entry.text, entry.lang);
+        if (!ok && seq === this.announcementSeq) {
+          this.speakFallbackFemale(entry.text, entry.lang, () => {
+            this.speakQueueTimer = window.setTimeout(() => void runNative(idx + 1), 320);
+          });
+          return;
+        }
+        if (seq === this.announcementSeq) {
+          this.speakQueueTimer = window.setTimeout(() => void runNative(idx + 1), 320);
+        }
+      };
+      this.speakQueueTimer = window.setTimeout(() => void runNative(0), 620);
+      return;
+    }
+
+    // Web path — studio female Bangla (Kore) & English (Zephyr) via /api/announce
     const prefetches = queue.map((q) => this.fetchPaAudioBuffer(q.text, q.lang, kind));
 
     const playStep = async (idx: number) => {
@@ -789,7 +905,6 @@ export class MetroAudioEngine {
       this.speakFallbackFemale(entry.text, entry.lang, advanceNext);
     };
 
-    // Wait just enough for the warm rising 4-note chime to finish before voice enters
     this.speakQueueTimer = window.setTimeout(() => {
       void playStep(0);
     }, 680);
@@ -850,25 +965,24 @@ export class MetroAudioEngine {
     );
   }
 
-  private triggerClatter(strength: number): void {
+  /** Very gentle low cushioned expansion-joint hum (replaces harsh kot-kot knocking). */
+  private triggerSoftExpansionHum(strength: number): void {
     if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
-    [0, 0.09].forEach((offset, idx) => {
-      if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer) return;
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = idx === 0 ? 290 : 230;
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.042 * strength, now + offset);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.05);
-      src.connect(filter);
-      filter.connect(gain);
-      gain.connect(this.ambientBusGain);
-      src.start(now + offset);
-      src.stop(now + offset + 0.06);
-    });
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 110;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.015 * strength, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.ambientBusGain);
+    src.start(now);
+    src.stop(now + 0.1);
   }
 
   public dispose(): void {

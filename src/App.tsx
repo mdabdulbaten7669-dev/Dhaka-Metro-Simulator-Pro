@@ -21,6 +21,7 @@ import {
 } from './game/mrtData';
 import type {
   CameraMode,
+  DirectionMode,
   FarePolicy,
   HudSnapshot,
   LiveryId,
@@ -398,12 +399,15 @@ export default function App() {
           onStepNotch={(d: number) => engineRef.current?.stepNotch(d)}
           onCasualThrottle={(v: number) => engineRef.current?.setCasualThrottle(v)}
           onToggleDirection={() => engineRef.current?.toggleDirection()}
+          onSetDirection={(d: DirectionMode) => engineRef.current?.setDirection(d)}
           onToggleAto={() => engineRef.current?.toggleAto()}
           onSetEBrake={(a: boolean) => engineRef.current?.setEBrake(a)}
           onToggleDoors={() => engineRef.current?.toggleDoors()}
           onTriggerPa={() => engineRef.current?.triggerManualAnnouncement()}
           onSetHorn={(a: boolean) => engineRef.current?.setHorn(a)}
           onSetCamera={(m: CameraMode) => engineRef.current?.setCameraMode(m)}
+          onResetCamera={() => engineRef.current?.resetCameraLook()}
+          onWalkCabin={(dz: number) => engineRef.current?.walkCabin(dz)}
           onToggleHeadlights={() => engineRef.current?.toggleHeadlights()}
           onToggleCabinLights={() => engineRef.current?.toggleCabinLights()}
           onToggleWipers={() => engineRef.current?.toggleWipers()}

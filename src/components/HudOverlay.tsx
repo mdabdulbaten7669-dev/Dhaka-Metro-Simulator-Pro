@@ -1,5 +1,11 @@
+import { useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Camera,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   CloudRain,
   Cpu,
@@ -10,10 +16,12 @@ import {
   EyeOff,
   Lamp,
   Lightbulb,
+  ListChecks,
   Megaphone,
   Moon,
   Pause,
   Play,
+  RotateCcw,
   Sun,
   Sunset,
   Users,
@@ -25,6 +33,7 @@ import { STATIONS } from '../game/mrtData';
 import type {
   CameraMode,
   ControlMode,
+  DirectionMode,
   HudSnapshot,
   NotchValue,
   RunResultSummary,
@@ -44,12 +53,15 @@ interface HudOverlayProps {
   onStepNotch: (delta: number) => void;
   onCasualThrottle: (v: number) => void;
   onToggleDirection: () => void;
+  onSetDirection: (dir: DirectionMode) => void;
   onToggleAto: () => void;
   onSetEBrake: (active: boolean) => void;
   onToggleDoors: () => void;
   onTriggerPa: () => void;
   onSetHorn: (active: boolean) => void;
   onSetCamera: (mode: CameraMode) => void;
+  onResetCamera: () => void;
+  onWalkCabin: (deltaZ: number) => void;
   onToggleHeadlights: () => void;
   onToggleCabinLights: () => void;
   onToggleWipers: () => void;
@@ -76,6 +88,7 @@ const NOTCH_LABELS: Array<{ val: NotchValue; label: string; group: 'power' | 'ne
 const CAMERA_MODES: Array<{ id: CameraMode; label: string }> = [
   { id: 'cab', label: 'Cab' },
   { id: 'desk', label: 'Desk' },
+  { id: 'cabin', label: 'Cabin' },
   { id: 'chase', label: 'Chase' },
   { id: 'drone', label: 'Drone' },
   { id: 'platform', label: 'Plat' },
@@ -91,14 +104,17 @@ export function HudOverlay({
   stopToast,
   runResult,
   onSetNotch,
+  onStepNotch,
   onCasualThrottle,
-  onToggleDirection,
+  onSetDirection,
   onToggleAto,
   onSetEBrake,
   onToggleDoors,
   onTriggerPa,
   onSetHorn,
   onSetCamera,
+  onResetCamera,
+  onWalkCabin,
   onToggleHeadlights,
   onToggleCabinLights,
   onToggleWipers,
@@ -109,6 +125,9 @@ export function HudOverlay({
   onReturnMenu,
   onRetryRun,
 }: HudOverlayProps) {
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const completedTasks = hud.driverTasks.filter((t) => t.completed).length;
+  const totalTasks = hud.driverTasks.length;
   const nextSt = STATIONS[hud.nextStationIndex] ?? STATIONS[STATIONS.length - 1];
   const scheduleLabel =
     Math.abs(hud.scheduleDeltaSec) <= 15
@@ -288,24 +307,146 @@ export function HudOverlay({
           })}
         </div>
 
-        {/* Realistic Live Bilingual Bangla + English PA Announcement LED Display */}
-        {hud.activeAnnouncement && (
-          <div className="mx-auto max-w-xl w-[92vw] px-3.5 py-1.5 rounded-lg bg-[#04120E]/92 border border-amber-400/45 flex items-center gap-2.5">
-            <Megaphone className="w-4 h-4 text-amber-300 shrink-0" />
-            <div className="min-w-0 flex-1 leading-snug">
-              <div className="font-bengali text-[12px] font-semibold text-amber-200 truncate">
-                {hud.activeAnnouncement.textBn}
+        {/* Driver Tasks Toggle + Compact Panel */}
+        <div className="flex items-start justify-between gap-2 relative">
+          <div className="pointer-events-auto flex flex-col items-start gap-1">
+            {totalTasks > 0 && (
+              <button
+                type="button"
+                onClick={() => setTasksOpen((v) => !v)}
+                className={`h-7 px-2.5 rounded-lg border flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer transition-colors ${
+                  tasksOpen
+                    ? 'bg-emerald-700/90 border-emerald-300 text-white'
+                    : 'bg-[#051410]/86 border-emerald-500/30 text-emerald-100 hover:bg-emerald-900/70'
+                }`}
+              >
+                <ListChecks className="w-3.5 h-3.5 text-amber-300" />
+                <span className="font-mono-tab">
+                  Tasks {completedTasks}/{totalTasks}
+                </span>
+              </button>
+            )}
+
+            {tasksOpen && totalTasks > 0 && (
+              <div className="w-64 sm:w-72 p-2.5 rounded-xl bg-[#051410]/94 border border-emerald-500/35 space-y-1.5 shadow-lg">
+                <div className="flex items-center justify-between text-[10px] font-mono-tab text-emerald-300 pb-1 border-b border-emerald-500/20">
+                  <span>DRIVER TASKS</span>
+                  <span className="text-amber-300">
+                    {completedTasks}/{totalTasks} DONE
+                  </span>
+                </div>
+                {hud.driverTasks.map((t) => {
+                  const pct = Math.min(100, Math.round((t.progress / Math.max(1, t.target)) * 100));
+                  return (
+                    <div
+                      key={t.id}
+                      className={`p-1.5 rounded-lg border text-[11px] ${
+                        t.completed
+                          ? 'bg-emerald-950/70 border-emerald-400/40 text-emerald-200'
+                          : 'bg-[#081d18]/80 border-emerald-500/15 text-emerald-50'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 leading-tight">
+                          <div className="font-semibold flex items-center gap-1 truncate">
+                            {t.completed && (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            )}
+                            <span className={t.completed ? 'line-through opacity-80' : ''}>
+                              {t.title}
+                            </span>
+                          </div>
+                          <div className="font-bengali text-[10px] text-emerald-300/85 truncate">
+                            {t.titleBn}
+                          </div>
+                        </div>
+                        <span className="font-mono-tab text-[10px] font-bold text-amber-300 shrink-0">
+                          +৳{t.rewardTaka}
+                        </span>
+                      </div>
+                      {!t.completed && t.target > 1 && (
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <div className="flex-1 h-1 rounded-full bg-emerald-950 overflow-hidden">
+                            <div
+                              className="h-full bg-amber-300 transition-transform origin-left"
+                              style={{ transform: `scaleX(${pct / 100})` }}
+                            />
+                          </div>
+                          <span className="font-mono-tab text-[9px] text-emerald-200/80">
+                            {Math.min(t.target, Math.floor(t.progress))}/{t.target}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-              <div className="text-[11px] text-emerald-100/90 truncate">
-                {hud.activeAnnouncement.textEn}
+            )}
+          </div>
+
+          {/* Realistic Live Bilingual Bangla + English PA Announcement LED Display */}
+          {hud.activeAnnouncement && (
+            <div className="flex-1 max-w-xl mx-auto px-3.5 py-1.5 rounded-lg bg-[#04120E]/92 border border-amber-400/45 flex items-center gap-2.5">
+              <Megaphone className="w-4 h-4 text-amber-300 shrink-0" />
+              <div className="min-w-0 flex-1 leading-snug">
+                <div className="font-bengali text-[12px] font-semibold text-amber-200 truncate">
+                  {hud.activeAnnouncement.textBn}
+                </div>
+                <div className="text-[11px] text-emerald-100/90 truncate">
+                  {hud.activeAnnouncement.textEn}
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
+
+          {/* Spacer to balance right side when no announcement */}
+          <div className="w-16 hidden sm:block shrink-0" />
+        </div>
       </div>
 
-      {/* Center Transient Notices (Precision stop bar / warning / boarding / toast) */}
+      {/* Center Transient Notices (Task Toast / Precision stop bar / warning / boarding / toast) */}
       <div className="flex flex-col items-center gap-2 pointer-events-none">
+        {hud.taskToast && (
+          <div className="px-4 py-2 rounded-xl bg-[#062119]/95 border border-amber-400/70 flex items-center gap-2.5 shadow-lg">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div className="text-xs font-display font-bold text-white">
+              TASK COMPLETE · <span className="text-emerald-200 font-semibold">{hud.taskToast.title}</span>
+            </div>
+            <span className="font-display text-xs font-extrabold text-amber-300 tabular-nums">
+              +৳ {hud.taskToast.rewardTaka}
+            </span>
+          </div>
+        )}
+
+        {hud.cameraMode === 'cabin' && (
+          <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#051410]/90 border border-emerald-400/40">
+            <button
+              type="button"
+              onClick={() => onWalkCabin(-1.5)}
+              disabled={hud.cabinWalkZ <= -7.6}
+              className="h-8 px-2.5 rounded-lg bg-[#09241d] hover:bg-emerald-800/70 disabled:opacity-40 border border-emerald-500/30 text-emerald-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Walk Back</span>
+            </button>
+            <div className="px-2 text-center leading-tight">
+              <div className="text-[10px] font-mono-tab font-bold text-emerald-300">
+                COACH VIEW ({hud.cabinWalkZ >= 0 ? `+${hud.cabinWalkZ.toFixed(1)}` : hud.cabinWalkZ.toFixed(1)}m)
+              </div>
+              <div className="text-[9px] text-emerald-100/70">Drag anywhere 360°</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onWalkCabin(1.5)}
+              disabled={hud.cabinWalkZ >= 7.6}
+              className="h-8 px-2.5 rounded-lg bg-[#09241d] hover:bg-emerald-800/70 disabled:opacity-40 border border-emerald-500/30 text-emerald-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <span>Walk Front</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {hud.errorBanner && (
           <div className="px-4 py-1.5 rounded-lg bg-[#0a231c]/95 border border-emerald-400/50 text-emerald-100 text-xs font-semibold">
             {hud.errorBanner}
@@ -393,35 +534,49 @@ export function HudOverlay({
       <div className="flex items-end justify-between gap-2">
         {/* Bottom-Left: Camera Switcher, Lights (Off/Low/High), Cabin Lights, Wipers, PA, Horn, Doors */}
         <div className="pointer-events-auto flex flex-col gap-1.5">
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#051410]/86 border border-emerald-500/25">
-            <Camera className="w-3.5 h-3.5 text-emerald-400 mx-1 shrink-0" />
-            {CAMERA_MODES.map((cm) => (
+          <div className="flex items-center gap-1 flex-wrap">
+            <div className="flex items-center gap-0.5 p-1 rounded-lg bg-[#051410]/86 border border-emerald-500/25">
+              <Camera className="w-3.5 h-3.5 text-emerald-400 mx-1 shrink-0" />
+              {CAMERA_MODES.map((cm) => (
+                <button
+                  key={cm.id}
+                  type="button"
+                  onClick={() => onSetCamera(cm.id)}
+                  className={`px-1.5 sm:px-2 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                    hud.cameraMode === cm.id
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-emerald-200/80 hover:text-white'
+                  }`}
+                >
+                  {cm.label}
+                </button>
+              ))}
               <button
-                key={cm.id}
                 type="button"
-                onClick={() => onSetCamera(cm.id)}
-                className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                  hud.cameraMode === cm.id
-                    ? 'bg-emerald-600 text-white'
-                    : 'text-emerald-200/80 hover:text-white'
+                onClick={onToggleAto}
+                className={`ml-1 px-2 py-1 rounded text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                  hud.atoEnabled
+                    ? 'bg-sky-500 text-[#041014]'
+                    : 'bg-[#09211b] text-sky-300 hover:bg-sky-900/40'
                 }`}
+                title="Toggle ATO Autopilot (G)"
               >
-                {cm.label}
+                <Cpu className="w-3 h-3" />
+                <span>ATO</span>
               </button>
-            ))}
-            <button
-              type="button"
-              onClick={onToggleAto}
-              className={`ml-1 px-2 py-1 rounded text-[11px] font-display font-bold flex items-center gap-1 cursor-pointer transition-colors ${
-                hud.atoEnabled
-                  ? 'bg-sky-500 text-[#041014]'
-                  : 'bg-[#09211b] text-sky-300 hover:bg-sky-900/40'
-              }`}
-              title="Toggle ATO Autopilot (G)"
-            >
-              <Cpu className="w-3 h-3" />
-              <span>ATO</span>
-            </button>
+            </div>
+
+            {hud.cameraLookOffsetActive && (
+              <button
+                type="button"
+                onClick={onResetCamera}
+                className="h-8 px-2.5 rounded-lg bg-amber-400/20 hover:bg-amber-400/35 border border-amber-300/60 text-amber-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                title="Reset camera angle & zoom"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset View</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1 flex-wrap">
@@ -533,29 +688,59 @@ export function HudOverlay({
 
           {controlMode === 'pro' ? (
             <div className="p-1.5 rounded-xl bg-[#051410]/90 border border-emerald-500/30 flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-2 px-1">
-                <button
-                  type="button"
-                  onClick={onToggleDirection}
-                  className={`px-2 py-0.5 rounded text-[10px] font-display font-bold cursor-pointer ${
-                    hud.direction === 'FWD'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-amber-500 text-[#05110E]'
-                  }`}
-                >
-                  {hud.direction}
-                </button>
-                <span className="text-[10px] font-mono-tab text-emerald-300">
-                  {hud.eBrakeActive
-                    ? 'EB'
-                    : hud.notch > 0
-                      ? `P${hud.notch}`
-                      : hud.notch < 0
-                        ? `B${Math.abs(hud.notch)}`
-                        : 'N'}
+              <div className="flex items-center justify-between gap-2 px-0.5">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onSetDirection('FWD')}
+                    className={`px-2 py-0.5 rounded text-[10px] font-display font-bold flex items-center gap-0.5 border cursor-pointer transition-colors ${
+                      hud.direction === 'FWD'
+                        ? 'bg-emerald-600 text-white border-emerald-300'
+                        : 'bg-[#09211b] text-emerald-300/75 border-emerald-500/20 hover:text-white'
+                    }`}
+                    title="Forward (সামনে)"
+                  >
+                    <ArrowUp className="w-3 h-3" />
+                    <span>FWD</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetDirection('REV')}
+                    className={`px-2 py-0.5 rounded text-[10px] font-display font-bold flex items-center gap-0.5 border cursor-pointer transition-colors ${
+                      hud.direction === 'REV'
+                        ? 'bg-amber-500 text-[#05110E] border-amber-200'
+                        : 'bg-[#1a180f] text-amber-300/75 border-amber-500/20 hover:text-amber-200'
+                    }`}
+                    title="Reverse (পিছনে)"
+                  >
+                    <ArrowDown className="w-3 h-3" />
+                    <span>REV</span>
+                  </button>
+                </div>
+
+                <span className="text-[10px] font-mono-tab font-bold text-emerald-200">
+                  GEAR:{' '}
+                  <strong className={hud.eBrakeActive ? 'text-red-400' : hud.notch > 0 ? 'text-emerald-300' : hud.notch < 0 ? 'text-amber-300' : 'text-white'}>
+                    {hud.eBrakeActive
+                      ? 'EB'
+                      : hud.notch > 0
+                        ? `P${hud.notch}`
+                        : hud.notch < 0
+                          ? `B${Math.abs(hud.notch)}`
+                          : 'N'}
+                  </strong>
                 </span>
               </div>
+
               <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => onStepNotch(-1)}
+                  className="h-9 px-2 rounded bg-[#23190f] hover:bg-amber-800/50 border border-amber-500/35 text-amber-200 text-xs font-display font-extrabold cursor-pointer"
+                  title="Brake / Gear Down"
+                >
+                  −
+                </button>
                 {NOTCH_LABELS.map((item) => {
                   const active = hud.notch === item.val && !hud.eBrakeActive;
                   const baseColor =
@@ -575,29 +760,54 @@ export function HudOverlay({
                       key={item.val}
                       type="button"
                       onClick={() => onSetNotch(item.val)}
-                      className={`w-7 sm:w-8 h-9 rounded text-[10px] font-display font-bold border cursor-pointer transition-colors ${baseColor}`}
+                      className={`w-6 sm:w-7 md:w-8 h-9 rounded text-[10px] font-display font-bold border cursor-pointer transition-colors ${baseColor}`}
                     >
                       {item.label}
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={() => onStepNotch(1)}
+                  className="h-9 px-2 rounded bg-[#0c2921] hover:bg-emerald-700/60 border border-emerald-500/40 text-emerald-200 text-xs font-display font-extrabold cursor-pointer"
+                  title="Power / Gear Up"
+                >
+                  +
+                </button>
               </div>
             </div>
           ) : (
-            <div className="px-3.5 py-2.5 rounded-xl bg-[#051410]/90 border border-emerald-500/30 w-44 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-[10px] font-mono-tab">
-                <button
-                  type="button"
-                  onClick={onToggleDirection}
-                  className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold cursor-pointer"
-                >
-                  {hud.direction}
-                </button>
+            <div className="px-3 py-2 rounded-xl bg-[#051410]/90 border border-emerald-500/30 w-52 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono-tab">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onSetDirection('FWD')}
+                    className={`px-1.5 py-0.5 rounded font-bold border cursor-pointer ${
+                      hud.direction === 'FWD'
+                        ? 'bg-emerald-600 text-white border-emerald-300'
+                        : 'bg-[#09211b] text-emerald-300/75 border-emerald-500/20'
+                    }`}
+                  >
+                    FWD
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetDirection('REV')}
+                    className={`px-1.5 py-0.5 rounded font-bold border cursor-pointer ${
+                      hud.direction === 'REV'
+                        ? 'bg-amber-500 text-[#05110E] border-amber-200'
+                        : 'bg-[#1a180f] text-amber-300/75 border-amber-500/20'
+                    }`}
+                  >
+                    REV
+                  </button>
+                </div>
                 <span className="text-emerald-200">
                   {hud.casualThrottle > 0.05
-                    ? `POWER ${Math.round(hud.casualThrottle * 100)}%`
+                    ? `PWR ${Math.round(hud.casualThrottle * 100)}%`
                     : hud.casualThrottle < -0.05
-                      ? `BRAKE ${Math.round(Math.abs(hud.casualThrottle) * 100)}%`
+                      ? `BRK ${Math.round(Math.abs(hud.casualThrottle) * 100)}%`
                       : 'COAST'}
                 </span>
               </div>

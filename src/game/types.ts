@@ -1,6 +1,6 @@
 export type WeatherPreset = 'morning' | 'sunset' | 'night' | 'monsoon';
 
-export type CameraMode = 'cab' | 'desk' | 'chase' | 'drone' | 'platform' | 'nose';
+export type CameraMode = 'cab' | 'desk' | 'cabin' | 'chase' | 'drone' | 'platform' | 'nose';
 
 export type ControlMode = 'pro' | 'casual';
 
@@ -82,6 +82,16 @@ export interface TycoonState {
   totalAncillaryRevenue: number;
   unclaimedDispatchTaka: number;
   lastDispatchTickMs: number;
+}
+
+export interface DriverTask {
+  id: string;
+  title: string;
+  titleBn: string;
+  rewardTaka: number;
+  progress: number;
+  target: number;
+  completed: boolean;
 }
 
 export interface CardTapEvent {
@@ -230,4 +240,8 @@ export interface HudSnapshot {
   missionTitleBn: string;
   isFreeDrive: boolean;
   errorBanner: string | null;
+  cameraLookOffsetActive: boolean;
+  cabinWalkZ: number;
+  driverTasks: DriverTask[];
+  taskToast: { title: string; rewardTaka: number } | null;
 }
