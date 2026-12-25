@@ -88,7 +88,8 @@ async function synthesizeWithGeminiTts(
   styleInstruction: string
 ): Promise<Buffer | null> {
   if (!audioAi) return null;
-  const voice = lang === 'bn' ? 'Kore' : 'Zephyr';
+  // Use consistent warm female voice 'Kore' across both Bangla & English announcements
+  const voice = 'Kore';
   const bcp47 = lang === 'bn' ? 'bn-BD' : 'en-GB';
   const models = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 
@@ -134,7 +135,7 @@ async function synthesizeWithGeminiTts(
 
 /**
  * POST /api/announce
- * Synthesizes authentic, sweet & expressive young Bangladeshi female Bangla + short English tag
+ * Synthesizes authentic, warm & natural Bangladeshi female Bangla + English
  * Dhaka MRT Line-6 PA announcements. Returns raw audio/wav (24kHz mono PCM RIFF).
  */
 app.post('/api/announce', async (req, res) => {
@@ -157,7 +158,7 @@ app.post('/api/announce', async (req, res) => {
       return;
     }
 
-    const cacheKey = `${lang}:${kind}:${rawText}`;
+    const cacheKey = `v3:${lang}:${kind}:${rawText}`;
     const cached = getCacheEntry(cacheKey);
     if (cached) {
       res.setHeader('Content-Type', 'audio/wav');
@@ -171,11 +172,11 @@ app.post('/api/announce', async (req, res) => {
     const styleInstruction =
       lang === 'bn'
         ? isUrgent
-          ? 'Sweet, polite, reassuring young Bangladeshi woman Dhaka Metro announcer speaking natural conversational Dhaka Bengali. Gentle warning tone, warm smile in voice, never robotic.'
-          : 'Cute, warm, bright, natural young Bangladeshi woman Dhaka Metro Rail PA announcer. Soft melodic Dhaka Bengali intonation, welcoming smile in voice, gentle natural breath pauses, crisp non-robotic delivery.'
+          ? 'Warm, gentle, crystal-clear native young Bangladeshi woman Dhaka Metro Rail PA announcer from Dhaka. Articulate every Bengali word smoothly and reassuringly in standard Dhaka Bengali, with natural studio microphone clarity and never robotic.'
+          : 'Warm, sweet, crystal-clear native young Bangladeshi woman Dhaka Metro Rail PA announcer from Dhaka. Pronounce every Dhaka Bengali station name slowly, clearly, and distinctly with gentle pauses before and after the station name. Natural studio broadcast warmth, zero robotic distortion.'
         : isUrgent
-          ? 'Clear, gentle, reassuring young female rapid transit announcer giving a crisp short safety tag.'
-          : 'Bright, sweet, poised young female metro announcer delivering a short crisp English station tag with warm transit cadence.';
+          ? 'Warm, clear, reassuring young female rapid transit announcer giving a crisp polite safety notice with clean studio clarity.'
+          : 'Warm, poised, friendly young female metro rail announcer delivering a crisp English station tag with clear natural diction and studio warmth.';
 
     const wavBuffer = await synthesizeWithGeminiTts(rawText, lang, styleInstruction);
     if (!wavBuffer) {

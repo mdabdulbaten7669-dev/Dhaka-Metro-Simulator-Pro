@@ -197,17 +197,44 @@ export class MetroAudioEngine {
     if (!this.nativeVoices.length) {
       return { lang: targetLang };
     }
-    const femaleHints = ['female', 'woman', 'bn-bd-x-ban', 'en-gb-x-gba', 'en-gb-x-gbc', 'en-in-x-ena', 'en-in-x-enc', 'en-us-x-sfg', 'en-us-x-iog', 'samantha', 'zira', 'karen', 'neerja', 'nabanita', 'tanisha', 'priya'];
+    const femaleHints = [
+      'female',
+      'woman',
+      'bn-bd-x-ban',
+      'bn-in-x-bnf',
+      'en-gb-x-gba',
+      'en-gb-x-gbc',
+      'en-gb-x-fis',
+      'en-in-x-ena',
+      'en-in-x-enc',
+      'en-us-x-sfg',
+      'en-us-x-tpf',
+      'en-us-x-iog',
+      'samantha',
+      'zira',
+      'karen',
+      'neerja',
+      'nabanita',
+      'tanisha',
+      'priya',
+    ];
     let best: { lang: string; name: string; index: number } | null = null;
     let bestScore = -100;
     for (const v of this.nativeVoices) {
       if (langPrefix === 'bn' && !v.lang.startsWith('bn')) continue;
       if (langPrefix === 'en' && !v.lang.startsWith('en')) continue;
       let score = 0;
-      if (femaleHints.some((h) => v.name.includes(h))) score += 18;
-      if (/\b(male|pradeep|bashkar|david|george|rishi)\b/.test(v.name)) score -= 25;
-      if (langPrefix === 'bn' && v.lang === 'bn-bd') score += 12;
-      if (langPrefix === 'bn' && v.lang === 'bn-in') score += 8;
+      if (femaleHints.some((h) => v.name.includes(h))) score += 28;
+      if (
+        /(male|man|pradeep|bashkar|david|george|rishi|hemant|madhur|daniel|arthur|brian|oliver|guy|andrew|espeak|pico|mbrola|bn-bd-x-bad|bn-bd-x-bam|bn-in-x-bnd|bn-in-x-bnm|en-gb-x-gbb|en-gb-x-gbd|en-gb-x-rjs|en-in-x-end|en-in-x-ene)/.test(
+          v.name
+        )
+      ) {
+        score -= 70;
+      }
+      if (v.name.includes('network') || v.name.includes('local')) score += 4;
+      if (langPrefix === 'bn' && v.lang === 'bn-bd') score += 16;
+      if (langPrefix === 'bn' && v.lang === 'bn-in') score += 9;
       if (langPrefix === 'en' && v.lang === 'en-gb') score += 12;
       if (langPrefix === 'en' && v.lang === 'en-in') score += 10;
       if (langPrefix === 'en' && v.lang === 'en-us') score += 8;
@@ -273,12 +300,20 @@ export class MetroAudioEngine {
       if (langPrefix === 'bn' && !lang.startsWith('bn')) continue;
       if (langPrefix === 'en' && !lang.startsWith('en')) continue;
       let score = 0;
-      if (femaleHints.some((h) => name.includes(h))) score += 20;
-      if (/\b(male|david|mark|george|rishi|pradeep|bashkar|man)\b/.test(name)) score -= 30;
-      if (name.includes('natural') || name.includes('neural') || name.includes('google')) score += 6;
+      if (femaleHints.some((h) => name.includes(h))) score += 28;
+      if (
+        /(male|david|mark|george|rishi|pradeep|bashkar|man|hemant|madhur|daniel|arthur|brian|oliver|guy|andrew|espeak|pico|mbrola)/.test(
+          name
+        )
+      ) {
+        score -= 70;
+      }
+      if (name.includes('natural') || name.includes('neural') || name.includes('google') || name.includes('online')) {
+        score += 12;
+      }
       if (langPrefix === 'bn') {
-        if (lang === 'bn-bd') score += 15;
-        else if (lang === 'bn-in') score += 12;
+        if (lang === 'bn-bd') score += 16;
+        else if (lang === 'bn-in') score += 10;
       } else {
         if (lang === 'en-gb') score += 14;
         else if (lang === 'en-in') score += 12;
@@ -289,7 +324,7 @@ export class MetroAudioEngine {
         best = v;
       }
     }
-    return best;
+    return bestScore > 0 ? best : null;
   }
 
   private createMetroReverbImpulse(ctx: AudioContext): AudioBuffer {
@@ -335,39 +370,23 @@ export class MetroAudioEngine {
       ambientBus.connect(master);
       this.ambientBusGain = ambientBus;
 
-      // Metro PA speaker chain
+      // Clean Studio PA Vocal Chain (full warmth, crisp articulation, zero noisy metallic convolver)
       const paInput = ctx.createGain();
-      paInput.gain.value = 1.05;
+      paInput.gain.value = 1.08;
       const paHighpass = ctx.createBiquadFilter();
       paHighpass.type = 'highpass';
-      paHighpass.frequency.value = 210;
+      paHighpass.frequency.value = 75;
       const paLowpass = ctx.createBiquadFilter();
       paLowpass.type = 'lowpass';
-      paLowpass.frequency.value = 5400;
-      const paPresence = ctx.createBiquadFilter();
-      paPresence.type = 'peaking';
-      paPresence.frequency.value = 2200;
-      paPresence.gain.value = 2.2;
+      paLowpass.frequency.value = 14500;
       const paComp = ctx.createDynamicsCompressor();
-      paComp.threshold.value = -18;
-      paComp.ratio.value = 3.5;
-
-      const dryGain = ctx.createGain();
-      dryGain.gain.value = 0.88;
-      const wetGain = ctx.createGain();
-      wetGain.gain.value = 0.14;
-      const convolver = ctx.createConvolver();
-      convolver.buffer = this.createMetroReverbImpulse(ctx);
+      paComp.threshold.value = -14;
+      paComp.ratio.value = 2.2;
 
       paInput.connect(paHighpass);
       paHighpass.connect(paLowpass);
-      paLowpass.connect(paPresence);
-      paPresence.connect(paComp);
-      paComp.connect(dryGain);
-      dryGain.connect(master);
-      paComp.connect(convolver);
-      convolver.connect(wetGain);
-      wetGain.connect(master);
+      paLowpass.connect(paComp);
+      paComp.connect(master);
       this.paInputGain = paInput;
 
       // Smooth pink-ish noise buffer (avoids harsh crackling)
@@ -1009,8 +1028,8 @@ export class MetroAudioEngine {
             await TextToSpeech.speak({
               text,
               lang: 'bn-IN',
-              rate: 0.96,
-              pitch: 1.15,
+              rate: 0.94,
+              pitch: 1.03,
               volume: Math.max(0.2, Math.min(1, this.volume)),
             });
             return true;
@@ -1023,8 +1042,8 @@ export class MetroAudioEngine {
         text,
         lang: targetLang,
         voice: picked?.voice,
-        rate: lang === 'bn' ? 0.96 : 0.98,
-        pitch: lang === 'bn' ? 1.16 : 1.12,
+        rate: lang === 'bn' ? 0.94 : 0.97,
+        pitch: 1.02,
         volume: Math.max(0.2, Math.min(1, this.volume)),
       });
       return true;
@@ -1047,8 +1066,8 @@ export class MetroAudioEngine {
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = lang === 'bn' ? voice?.lang || 'bn-BD' : voice?.lang || 'en-GB';
       if (voice) utter.voice = voice;
-      utter.rate = lang === 'bn' ? 0.96 : 0.98;
-      utter.pitch = lang === 'bn' ? 1.16 : 1.12;
+      utter.rate = lang === 'bn' ? 0.94 : 0.97;
+      utter.pitch = 1.02;
       utter.volume = Math.min(1, this.volume * 0.95);
       utter.onend = onDone;
       utter.onerror = onDone;
@@ -1077,12 +1096,35 @@ export class MetroAudioEngine {
     }
   }
 
+  private getSpokenStationNameBn(station: StationDef): string {
+    const map: Record<string, string> = {
+      'uttara-north': 'উত্তরা, উত্তর',
+      'uttara-center': 'উত্তরা, সেন্টার',
+      'uttara-south': 'উত্তরা, দক্ষিণ',
+      pallabi: 'পল্লবী',
+      'mirpur-11': 'মিরপুর, এগারো',
+      'mirpur-10': 'মিরপুর, দশ',
+      kazipara: 'কাজী পাড়া',
+      shewrapara: 'শেওড়া পাড়া',
+      agargaon: 'আগারগাঁও',
+      'bijoy-sarani': 'বিজয়, সরণি',
+      farmgate: 'ফার্ম গেট',
+      'karwan-bazar': 'কারওয়ান, বাজার',
+      shahbagh: 'শাহ্‌-বাগ',
+      'dhaka-university': 'ঢাকা, বিশ্ববিদ্যালয়',
+      'bangladesh-secretariat': 'বাংলাদেশ, সচিবালয়',
+      motijheel: 'মতিঝিল',
+    };
+    return map[station.id] ?? station.nameBn;
+  }
+
   public triggerAnnouncement(
     kind: AnnouncementItem['kind'],
     textBn: string,
     textEn: string,
     minBannerMs = 9500,
-    stationId?: string
+    stationId?: string,
+    spokenBn?: string
   ): void {
     const seq = ++this.announcementSeq;
     const item: AnnouncementItem = {
@@ -1111,14 +1153,16 @@ export class MetroAudioEngine {
       if (kind === 'welcome') return `welcome_${lang}.wav`;
       if (kind === 'door_closing') return `door_closing_${lang}.wav`;
       if (kind === 'ebrake') return `ebrake_${lang}.wav`;
+      if (kind === 'terminus' && stationId) return `terminus_${stationId}_${lang}.wav`;
       if (stationId && kind === 'next_station') return `next_${stationId}_${lang}.wav`;
       if (stationId && kind === 'arriving') return `arr_${stationId}_${lang}.wav`;
+      if (stationId === 'depot-ready') return `depot_ready_${lang}.wav`;
       return undefined;
     };
 
     const queue: Array<{ text: string; lang: 'bn' | 'en'; offlineFile?: string }> = [];
     if (this.announcementLang === 'both' || this.announcementLang === 'bn') {
-      queue.push({ text: textBn, lang: 'bn', offlineFile: fileFor('bn') });
+      queue.push({ text: spokenBn ?? textBn, lang: 'bn', offlineFile: fileFor('bn') });
     }
     if (this.announcementLang === 'both' || this.announcementLang === 'en') {
       queue.push({ text: textEn, lang: 'en', offlineFile: fileFor('en') });
@@ -1183,7 +1227,7 @@ export class MetroAudioEngine {
         }
       }
 
-      // 3) Native Android TTS (offline APK fallback for remaining stations)
+      // 3) Native Android TTS (offline APK fallback for remaining dynamic lines)
       if (this.isNativeAndroid && seq === this.announcementSeq) {
         const ok = await this.speakNativeAndroid(entry.text, entry.lang);
         if (ok) {
@@ -1202,6 +1246,7 @@ export class MetroAudioEngine {
   }
 
   public announceWelcome(destination: StationDef, isExpress = false): void {
+    const destSpoken = this.getSpokenStationNameBn(destination);
     this.triggerAnnouncement(
       'welcome',
       isExpress
@@ -1210,7 +1255,11 @@ export class MetroAudioEngine {
       isExpress
         ? `Welcome to Dhaka Metro Express bound for ${destination.nameEn}.`
         : `Welcome aboard MRT Line-6 for ${destination.nameEn}. Tap pass at exit.`,
-      12500
+      12500,
+      undefined,
+      isExpress
+        ? `আসসালামু আলাইকুম। ঢাকা মেট্রো এক্সপ্রেস সার্ভিসে স্বাগতম। এই ট্রেনটি — ${destSpoken} — পর্যন্ত যাবে। বের হওয়ার সময় আপনার কার্ড পাঞ্চ করবেন।`
+        : `আসসালামু আলাইকুম। ঢাকা মেট্রোরেলে আপনাকে স্বাগতম। আমাদের গন্তব্য — ${destSpoken}। বের হওয়ার সময় আপনার র‍্যাপিড পাস বা এম আর টি পাস পাঞ্চ করবেন।`
     );
   }
 
@@ -1219,17 +1268,22 @@ export class MetroAudioEngine {
       'door_closing',
       'দরজা বন্ধ হচ্ছে, অনুগ্রহ করে হলুদ দাগের ভেতরে নিরাপদে দাঁড়ান।',
       'Doors closing. Stand clear.',
-      8000
+      8000,
+      undefined,
+      'দরজা বন্ধ হচ্ছে। অনুগ্রহ করে, হলুদ দাগের ভেতরে, নিরাপদে দাঁড়ান।'
     );
   }
 
   public announceStation(station: StationDef, arriving: boolean, isTerminus = false): void {
+    const spokenName = this.getSpokenStationNameBn(station);
     if (isTerminus && arriving) {
       this.triggerAnnouncement(
         'terminus',
         `আমরা এখন শেষ স্টেশন ${station.nameBn}-এ পৌঁছাচ্ছি। নামার সময় নিজের জিনিসপত্র সাথে নিন, ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ!`,
         `Arriving terminal: ${station.nameEn}. Thank you.`,
-        13500
+        13500,
+        station.id,
+        `আমরা এখন, শেষ স্টেশন — ${spokenName} — পৌঁছাচ্ছি। নামার সময় নিজের জিনিসপত্র সাথে নিন। ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ।`
       );
       return;
     }
@@ -1240,7 +1294,8 @@ export class MetroAudioEngine {
         `আমরা এখন ${station.nameBn} স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে, নামার সময় একটু দেখে নামবেন।`,
         `Arriving: ${station.nameEn}. Doors right.`,
         11500,
-        station.id
+        station.id,
+        `আমরা এখন — ${spokenName} — স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে। নামার সময় একটু দেখে নামবেন।`
       );
     } else {
       this.triggerAnnouncement(
@@ -1248,17 +1303,22 @@ export class MetroAudioEngine {
         `পরবর্তী স্টেশন, ${station.nameBn}। দরজা ডান দিকে খুলবে।`,
         `Next station: ${station.nameEn}.`,
         9000,
-        station.id
+        station.id,
+        `পরবর্তী স্টেশন — ${spokenName}। দরজা ডান দিকে খুলবে।`
       );
     }
   }
 
   public announceExpressSkip(skipped: StationDef, nextStop: StationDef): void {
+    const skippedSpoken = this.getSpokenStationNameBn(skipped);
+    const nextSpoken = this.getSpokenStationNameBn(nextStop);
     this.triggerAnnouncement(
       'manual',
       `এটি এক্সপ্রেস ট্রেন, আমরা ${skipped.nameBn} স্টেশনটি অতিক্রম করছি। পরবর্তী বিরতি ${nextStop.nameBn}।`,
       `Express bypass: ${skipped.nameEn}. Next stop: ${nextStop.nameEn}.`,
-      8500
+      8500,
+      undefined,
+      `এটি এক্সপ্রেস ট্রেন। আমরা — ${skippedSpoken} — স্টেশনটি অতিক্রম করছি। পরবর্তী বিরতি — ${nextSpoken}।`
     );
   }
 
@@ -1267,7 +1327,9 @@ export class MetroAudioEngine {
       'manual',
       'উত্তরা দিয়াবাড়ি ডিপো থেকে মূল লাইনে প্রবেশ করছে। অনুগ্রহ করে ২৫ কিলোমিটার গতিসীমা মেনে চলুন।',
       'Entering mainline from Diabari Depot.',
-      8500
+      8500,
+      'depot-ready',
+      'উত্তরা, দিয়া-বাড়ি ডিপো থেকে মূল লাইনে প্রবেশ করছে। অনুগ্রহ করে, পঁচিশ কিলোমিটার গতিসীমা মেনে চলুন।'
     );
   }
 
@@ -1276,7 +1338,9 @@ export class MetroAudioEngine {
       'ebrake',
       'জরুরি ব্রেক প্রয়োগ করা হয়েছে, দয়া করে শান্ত থাকুন এবং হাতল ধরে দাঁড়ান।',
       'Emergency brake applied.',
-      8500
+      8500,
+      undefined,
+      'জরুরি ব্রেক প্রয়োগ করা হয়েছে। দয়া করে শান্ত থাকুন এবং হাতল ধরে দাঁড়ান।'
     );
   }
 

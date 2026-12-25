@@ -1,1 +1,24 @@
-[]
+[
+  "arr_pallabi_bn.wav",
+  "arr_uttara-center_bn.wav",
+  "arr_uttara-center_en.wav",
+  "arr_uttara-north_bn.wav",
+  "arr_uttara-north_en.wav",
+  "arr_uttara-south_bn.wav",
+  "depot_ready_bn.wav",
+  "depot_ready_en.wav",
+  "door_closing_bn.wav",
+  "door_closing_en.wav",
+  "ebrake_bn.wav",
+  "ebrake_en.wav",
+  "next_pallabi_bn.wav",
+  "next_pallabi_en.wav",
+  "next_uttara-center_bn.wav",
+  "next_uttara-center_en.wav",
+  "next_uttara-north_bn.wav",
+  "next_uttara-north_en.wav",
+  "next_uttara-south_bn.wav",
+  "next_uttara-south_en.wav",
+  "welcome_bn.wav",
+  "welcome_en.wav"
+]
