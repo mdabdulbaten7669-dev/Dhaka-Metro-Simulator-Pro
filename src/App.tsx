@@ -13,6 +13,8 @@ import {
   FARE_POLICY_META,
   FLEET_TRAIN_PRICES,
   getFleetPassivePerMin,
+  getHornById,
+  getLiveryById,
   loadPlayerSave,
   MAX_FLEET_SIZE,
   persistPlayerSave,
@@ -23,6 +25,7 @@ import type {
   CameraMode,
   DirectionMode,
   FarePolicy,
+  HornStyleId,
   HudSnapshot,
   LiveryId,
   MissionDef,
@@ -274,25 +277,39 @@ export default function App() {
   };
 
   const handleSelectOrBuyLivery = (id: LiveryId) => {
-    const prices: Record<LiveryId, number> = {
-      mrt_classic: 0,
-      bijoy_heritage: 3500,
-      night_express: 6000,
-      monsoon_silver: 8500,
-    };
+    const train = getLiveryById(id);
     commitSave((prev) => {
       if (prev.ownedLiveries.includes(id)) {
         return { ...prev, equippedLivery: id };
       }
-      const price = prices[id];
-      if (prev.walletTaka < price) return prev;
+      if (prev.walletTaka < train.price) return prev;
       return {
         ...prev,
-        walletTaka: prev.walletTaka - price,
+        walletTaka: prev.walletTaka - train.price,
         ownedLiveries: [...prev.ownedLiveries, id],
         equippedLivery: id,
       };
     });
+  };
+
+  const handleSelectOrBuyHorn = (id: HornStyleId) => {
+    const horn = getHornById(id);
+    commitSave((prev) => {
+      if (prev.ownedHorns.includes(id)) {
+        return { ...prev, equippedHorn: id };
+      }
+      if (prev.walletTaka < horn.price) return prev;
+      return {
+        ...prev,
+        walletTaka: prev.walletTaka - horn.price,
+        ownedHorns: [...prev.ownedHorns, id],
+        equippedHorn: id,
+      };
+    });
+  };
+
+  const handlePreviewHorn = (id: HornStyleId) => {
+    engineRef.current?.previewHorn(id);
   };
 
   const handleClaimChallenge = (challengeId: string) => {
@@ -425,6 +442,9 @@ export default function App() {
           onInvalidateCustomAudio={(key?: string) => engineRef.current?.invalidateCustomAudioCache(key)}
           onBuyUpgrade={handleBuyUpgrade}
           onSelectOrBuyLivery={handleSelectOrBuyLivery}
+          onSelectOrBuyHorn={handleSelectOrBuyHorn}
+          onPreviewHorn={handlePreviewHorn}
+          onSetShowcase={(active, previewTrainId) => engineRef.current?.setShowcaseMode(active, previewTrainId)}
           onBuyFleetTrain={handleBuyFleetTrain}
           onUpgradeTycoon={handleUpgradeTycoon}
           onSetFarePolicy={handleSetFarePolicy}

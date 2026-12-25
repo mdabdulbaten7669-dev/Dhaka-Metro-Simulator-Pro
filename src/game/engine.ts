@@ -12,6 +12,7 @@ import {
   DEPOT_START_Z_M,
   FARE_POLICY_META,
   getExpressStoppingStations,
+  getHornById,
   getLiveryById,
   getSpeedLimitAtZ,
   getTrackCenterX,
@@ -31,10 +32,12 @@ import {
   createArrivalBoardTexture,
   createBrickApartmentTextures,
   createBuildingFacadeTextures,
+  createCabGlassReflectionTexture,
   createCommercialPlazaTextures,
   createConcreteTexture,
   createConstructionTexture,
   createContactShadowTexture,
+  createDhakaParallaxSkylineTexture,
   createGlassTowerTextures,
   createMrtRouteStripTexture,
   createPillarLabelTexture,
@@ -59,8 +62,10 @@ import type {
   DriverTask,
   FpsLimitSetting,
   HeadlightMode,
+  HornStyleId,
   HudSnapshot,
   LiveryDef,
+  LiveryId,
   MissionDef,
   NotchValue,
   PlayerSave,
@@ -178,6 +183,12 @@ export class DhakaMetroEngine {
   private rimLight!: THREE.DirectionalLight;
   private fog!: THREE.FogExp2;
   private skyDome!: THREE.Mesh;
+  private skylineNearMesh!: THREE.Mesh;
+  private skylineFarMesh!: THREE.Mesh;
+  private skylineNearMat!: THREE.MeshStandardMaterial;
+  private skylineFarMat!: THREE.MeshStandardMaterial;
+  private sunShaftsGroup!: THREE.Group;
+  private sunShaftMat!: THREE.MeshBasicMaterial;
   private skyTextures: Record<WeatherPreset, THREE.Texture>;
   private envTextures: Partial<Record<WeatherPreset, THREE.Texture>> = {};
   private pmremGenerator!: THREE.PMREMGenerator;
@@ -186,6 +197,7 @@ export class DhakaMetroEngine {
   private bodyMat!: THREE.MeshPhysicalMaterial;
   private primaryStripeMat!: THREE.MeshStandardMaterial;
   private accentStripeMat!: THREE.MeshStandardMaterial;
+  private ledStripMat!: THREE.MeshStandardMaterial;
   private roofMat!: THREE.MeshStandardMaterial;
   private cabFrameMat!: THREE.MeshStandardMaterial;
   private windowEmissiveMat!: THREE.MeshStandardMaterial;
@@ -251,6 +263,7 @@ export class DhakaMetroEngine {
   private leadNoseMesh!: THREE.Mesh;
   private leadWindshieldMesh!: THREE.Mesh;
   private cabWindshieldRainOverlay!: THREE.Mesh;
+  private cabGlassSheenOverlay!: THREE.Mesh;
   private cabLeverPivot!: THREE.Group;
   private cabDirLever!: THREE.Mesh;
   private cabEBrakeBtn!: THREE.Mesh;
@@ -276,6 +289,8 @@ export class DhakaMetroEngine {
   private sparkLight!: THREE.PointLight;
   private rainLines!: THREE.LineSegments;
   private rainPositions!: Float32Array;
+  private motionStreaksLines!: THREE.LineSegments;
+  private motionStreaksMat!: THREE.LineBasicMaterial;
   private headlightCones: THREE.Mesh[] = [];
   private groundPlane!: THREE.Mesh;
   private stopZonePointLight!: THREE.PointLight;
@@ -339,6 +354,16 @@ export class DhakaMetroEngine {
   private depotCleared = false;
   private cabSwitchNotice: string | null = null;
   private cabSwitchNoticeTimer = 0;
+
+  // Hard-brake telemetry & 360° Store Showcase turntable
+  private brakeCylinderBar = 0;
+  private stoppingDistanceM = 0;
+  private recommendedNotch: NotchValue = 0;
+  private etaSeconds = 0;
+  private showcaseActive = false;
+  private showcaseYaw = 0.62;
+  private showcasePitch = 0.16;
+  private showcaseZoom = 1.0;
 
   // Simulation state (isolated from React renders)
   private screen: AppScreen = 'menu';
@@ -432,6 +457,7 @@ export class DhakaMetroEngine {
       initialSave.settings.announcementLang ?? 'both',
       initialSave.settings.paVoiceStyle ?? 'studio'
     );
+    this.audio.setHornStyle(initialSave.equippedHorn ?? 'standard');
     this.controlMode = initialSave.settings.controlMode;
     this.weather = initialSave.settings.defaultWeather;
     this.timeOfDay = initialSave.settings.timeOfDay ?? 'morning';
@@ -582,6 +608,67 @@ export class DhakaMetroEngine {
     this.geometriesToDispose.push(skyGeo);
     this.materialsToDispose.push(skyMat);
 
+    // Multi-layered Dhaka 2.5D Parallax Horizon Skyline Cycloramas (eliminates empty flat horizon)
+    const skyNearMaps = createDhakaParallaxSkylineTexture(0, this.maxAnisotropy);
+    const skyFarMaps = createDhakaParallaxSkylineTexture(1, this.maxAnisotropy);
+    this.texturesToDispose.push(skyNearMaps.map, skyNearMaps.emissiveMap, skyFarMaps.map, skyFarMaps.emissiveMap);
+
+    this.skylineNearMat = new THREE.MeshStandardMaterial({
+      map: skyNearMaps.map,
+      emissiveMap: skyNearMaps.emissiveMap,
+      emissive: new THREE.Color(0xffdfa8),
+      emissiveIntensity: 0.08,
+      transparent: true,
+      alphaTest: 0.06,
+      depthWrite: false,
+      roughness: 0.9,
+      side: THREE.BackSide,
+    });
+    this.skylineFarMat = new THREE.MeshStandardMaterial({
+      map: skyFarMaps.map,
+      emissiveMap: skyFarMaps.emissiveMap,
+      emissive: new THREE.Color(0xbbe6ff),
+      emissiveIntensity: 0.06,
+      transparent: true,
+      alphaTest: 0.05,
+      depthWrite: false,
+      roughness: 0.95,
+      side: THREE.BackSide,
+    });
+
+    const nearCylGeo = new THREE.CylinderGeometry(285, 285, 96, 48, 1, true);
+    const farCylGeo = new THREE.CylinderGeometry(490, 490, 148, 48, 1, true);
+    this.skylineNearMesh = new THREE.Mesh(nearCylGeo, this.skylineNearMat);
+    this.skylineNearMesh.position.y = 44;
+    this.skylineNearMesh.renderOrder = 1;
+    this.skylineFarMesh = new THREE.Mesh(farCylGeo, this.skylineFarMat);
+    this.skylineFarMesh.position.y = 66;
+    this.skylineFarMesh.renderOrder = 0;
+    this.scene.add(this.skylineFarMesh, this.skylineNearMesh);
+    this.geometriesToDispose.push(nearCylGeo, farCylGeo);
+    this.materialsToDispose.push(this.skylineNearMat, this.skylineFarMat);
+
+    // Atmospheric Volumetric Sun Shafts (visible on clear mornings/noon/sunsets)
+    this.sunShaftsGroup = new THREE.Group();
+    this.sunShaftMat = new THREE.MeshBasicMaterial({
+      color: 0xffe4ad,
+      transparent: true,
+      opacity: 0.055,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const shaftGeo = new THREE.PlaneGeometry(46, 210);
+    for (let i = 0; i < 3; i++) {
+      const shaft = new THREE.Mesh(shaftGeo, this.sunShaftMat);
+      shaft.position.set(110 + i * 32, 95, -90 + i * 140);
+      shaft.rotation.set(0.18, -0.65, -0.34);
+      this.sunShaftsGroup.add(shaft);
+    }
+    this.scene.add(this.sunShaftsGroup);
+    this.geometriesToDispose.push(shaftGeo);
+    this.materialsToDispose.push(this.sunShaftMat);
+
     // 3-point outdoor lighting rig
     this.hemiLight = new THREE.HemisphereLight(0xd9eeff, 0x455346, 0.85);
     this.scene.add(this.hemiLight);
@@ -706,6 +793,14 @@ export class DhakaMetroEngine {
       metalness: 0.15,
     });
 
+    this.ledStripMat = new THREE.MeshStandardMaterial({
+      color: 0x10b981,
+      emissive: 0x10b981,
+      emissiveIntensity: 0.7,
+      roughness: 0.2,
+      metalness: 0.3,
+    });
+
     this.roofMat = new THREE.MeshStandardMaterial({
       color: 0x5b676b,
       roughness: 0.52,
@@ -745,6 +840,7 @@ export class DhakaMetroEngine {
       this.bodyMat,
       this.primaryStripeMat,
       this.accentStripeMat,
+      this.ledStripMat,
       this.roofMat,
       this.cabFrameMat,
       this.windowEmissiveMat,
@@ -1765,10 +1861,12 @@ export class DhakaMetroEngine {
       redStripe.position.set(0, 1.62, bodyOffsetZ);
       car.add(redStripe);
 
-      // Upper green hairline above windows
+      // Upper hairline + illuminated LED livery trim strip
       const topGreen = new THREE.Mesh(new THREE.BoxGeometry(2.98, 0.18, bodyLen + 0.04), this.primaryStripeMat);
       topGreen.position.set(0, 3.82, bodyOffsetZ);
-      car.add(topGreen);
+      const ledStrip = new THREE.Mesh(new THREE.BoxGeometry(3.01, 0.055, bodyLen + 0.06), this.ledStripMat);
+      ledStrip.position.set(0, 3.63, bodyOffsetZ);
+      car.add(topGreen, ledStrip);
 
       // Side passenger windows
       const winGeo = new THREE.BoxGeometry(0.06, 1.05, 1.78);
@@ -1843,12 +1941,14 @@ export class DhakaMetroEngine {
         car.add(ws);
         this.leadWindshieldMesh = ws;
 
-        // Front green/red nose stripes
+        // Front livery stripes + illuminated LED signature bar
         const noseRed = new THREE.Mesh(new THREE.BoxGeometry(2.94, 0.22, 0.28), this.accentStripeMat);
         noseRed.position.set(0, 1.68, CAR_LENGTH_M / 2 + 0.02);
         const noseGreen = new THREE.Mesh(new THREE.BoxGeometry(2.94, 0.34, 0.24), this.primaryStripeMat);
         noseGreen.position.set(0, 2.05, CAR_LENGTH_M / 2 + 0.02);
-        car.add(noseRed, noseGreen);
+        const noseLed = new THREE.Mesh(new THREE.BoxGeometry(2.65, 0.065, 0.12), this.ledStripMat);
+        noseLed.position.set(0, 2.29, CAR_LENGTH_M / 2 + 0.13);
+        car.add(noseRed, noseGreen, noseLed);
 
         // Dual LED headlights + volumetric light cones
         [-0.95, 0.95].forEach((hx) => {
@@ -2042,7 +2142,23 @@ export class DhakaMetroEngine {
     brow.position.set(0, 2.58, 0.82);
     cab.add(pillarL, pillarR, brow);
 
-    // Translucent Windshield Monsoon Rain Streaks overlay
+    // Translucent Windshield Glass Sheen + Monsoon Rain Streaks overlays
+    const glassSheenTex = createCabGlassReflectionTexture(this.maxAnisotropy);
+    this.texturesToDispose.push(glassSheenTex);
+    const glassSheenMat = new THREE.MeshBasicMaterial({
+      map: glassSheenTex,
+      transparent: true,
+      opacity: 0.45,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.materialsToDispose.push(glassSheenMat);
+    this.cabGlassSheenOverlay = new THREE.Mesh(new THREE.PlaneGeometry(2.64, 1.48), glassSheenMat);
+    this.cabGlassSheenOverlay.position.set(0, 1.98, 0.94);
+    this.cabGlassSheenOverlay.rotation.y = Math.PI;
+    cab.add(this.cabGlassSheenOverlay);
+
     const rainGlassTex = createWindshieldRainTexture(this.maxAnisotropy);
     this.texturesToDispose.push(rainGlassTex);
     const rainGlassMat = new THREE.MeshBasicMaterial({
@@ -2591,6 +2707,39 @@ export class DhakaMetroEngine {
     this.scene.add(this.rainLines);
     this.geometriesToDispose.push(rainGeo);
     this.materialsToDispose.push(rainMat);
+
+    // High-speed peripheral motion-blur streaks (subtle cockpit peripheral speed cue > 62 km/h)
+    const streakCount = 32;
+    const streakPos = new Float32Array(streakCount * 2 * 3);
+    for (let i = 0; i < streakCount; i++) {
+      const ang = (i / streakCount) * Math.PI * 2;
+      const rad = 2.6 + (i % 3) * 0.65;
+      const x = Math.cos(ang) * rad;
+      const y = Math.sin(ang) * rad * 0.65;
+      const zStart = -2.2 - (i % 4) * 1.4;
+      const b = i * 6;
+      streakPos[b] = x;
+      streakPos[b + 1] = y;
+      streakPos[b + 2] = zStart;
+      streakPos[b + 3] = x * 1.04;
+      streakPos[b + 4] = y * 1.04;
+      streakPos[b + 5] = zStart - 3.6;
+    }
+    const streakGeo = new THREE.BufferGeometry();
+    streakGeo.setAttribute('position', new THREE.BufferAttribute(streakPos, 3));
+    this.motionStreaksMat = new THREE.LineBasicMaterial({
+      color: 0xdbeafe,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.motionStreaksLines = new THREE.LineSegments(streakGeo, this.motionStreaksMat);
+    this.motionStreaksLines.visible = false;
+    this.motionStreaksLines.frustumCulled = false;
+    this.scene.add(this.motionStreaksLines);
+    this.geometriesToDispose.push(streakGeo);
+    this.materialsToDispose.push(this.motionStreaksMat);
   }
 
   private updateCorridorGeometry(centerZ: number, force = false): void {
@@ -2598,9 +2747,27 @@ export class DhakaMetroEngine {
     if (!force && snappedZ === this.lastCorridorSnapZ) return;
     this.lastCorridorSnapZ = snappedZ;
 
-    // Update ground & sky dome position & Diabari Depot visibility
-    this.groundPlane.position.set(getTrackCenterX(centerZ), 0, centerZ);
-    this.skyDome.position.set(getTrackCenterX(centerZ), 0, centerZ);
+    // Update ground, sky dome, parallax Dhaka skyline cylinders & sun shafts
+    const trackCx = getTrackCenterX(centerZ);
+    this.groundPlane.position.set(trackCx, 0, centerZ);
+    this.skyDome.position.set(trackCx, 0, centerZ);
+    if (this.skylineNearMesh) {
+      this.skylineNearMesh.position.set(trackCx, 44, centerZ);
+      if (this.skylineNearMat.map) {
+        this.skylineNearMat.map.offset.x = (centerZ * 0.00018) % 1;
+        if (this.skylineNearMat.emissiveMap) this.skylineNearMat.emissiveMap.offset.x = this.skylineNearMat.map.offset.x;
+      }
+    }
+    if (this.skylineFarMesh) {
+      this.skylineFarMesh.position.set(trackCx, 66, centerZ);
+      if (this.skylineFarMat.map) {
+        this.skylineFarMat.map.offset.x = (centerZ * 0.00009) % 1;
+        if (this.skylineFarMat.emissiveMap) this.skylineFarMat.emissiveMap.offset.x = this.skylineFarMat.map.offset.x;
+      }
+    }
+    if (this.sunShaftsGroup) {
+      this.sunShaftsGroup.position.set(trackCx, 0, centerZ);
+    }
     if (this.depotGroup) {
       this.depotGroup.visible = centerZ < 450;
     }
@@ -3217,9 +3384,10 @@ export class DhakaMetroEngine {
     if (showCab && this.simTimeSec - this.lastClusterUpdate > 0.14) {
       this.lastClusterUpdate = this.simTimeSec;
       const nextSt = STATIONS[this.getNextStationIndex()] ?? STATIONS[STATIONS.length - 1];
+      const equippedTrain = getLiveryById(this.currentSave.equippedLivery);
       this.cabCluster.render(
         this.speedMs * 3.6,
-        getSpeedLimitAtZ(this.zMeters),
+        getSpeedLimitAtZ(this.zMeters, equippedTrain.topSpeedKmh),
         this.notch,
         this.direction,
         this.doorsOpen,
@@ -3329,6 +3497,21 @@ export class DhakaMetroEngine {
             : 0.18
       : 0.04;
     this.windowEmissiveMat.emissiveIntensity = targetWinGlow;
+
+    // Speed-sensitive peripheral motion-blur streaks above 62 km/h
+    if (this.motionStreaksLines) {
+      const showStreaks =
+        this.screen === 'playing' &&
+        speedKmh > 62 &&
+        (this.cameraMode === 'cab' || this.cameraMode === 'desk' || this.cameraMode === 'nose');
+      this.motionStreaksLines.visible = showStreaks;
+      if (showStreaks) {
+        this.motionStreaksLines.position.copy(this.camera.position);
+        this.motionStreaksLines.quaternion.copy(this.camera.quaternion);
+        const norm = Math.min(1, (speedKmh - 62) / 68);
+        this.motionStreaksMat.opacity = norm * 0.22;
+      }
+    }
   }
 
   private updateCamera(dt: number): void {
@@ -3338,7 +3521,7 @@ export class DhakaMetroEngine {
     leadCarGroup.updateMatrixWorld(true);
 
     // Gentle speed-based FOV cue + User Cab FOV preference
-    const speedFrac = Math.min(1, Math.abs(this.speedMs * 3.6) / 90);
+    const speedFrac = Math.min(1, Math.abs(this.speedMs * 3.6) / 100);
     const userCabFov = this.currentSave.settings.cabFov ?? 64;
     const baseFov =
       this.cameraMode === 'cabin'
@@ -3346,7 +3529,7 @@ export class DhakaMetroEngine {
         : this.cameraMode === 'cab' || this.cameraMode === 'desk'
           ? userCabFov
           : Math.max(48, userCabFov - 8);
-    const targetFov = baseFov + speedFrac * 3.8;
+    const targetFov = baseFov + speedFrac * 4.2;
     const nextFov = THREE.MathUtils.damp(this.camera.fov, targetFov, 4, dt);
     if (Math.abs(nextFov - this.camera.fov) > 0.02) {
       this.camera.fov = nextFov;
@@ -3354,9 +3537,23 @@ export class DhakaMetroEngine {
     }
 
     if (this.screen === 'menu') {
-      const pan = Math.sin(this.simTimeSec * 0.22) * 14;
-      _vA.set(17 + Math.cos(this.simTimeSec * 0.15) * 6, 8.2, 22 + pan * 0.6);
-      _vB.set(-1.5, 2.6, -14);
+      if (this.showcaseActive) {
+        if (!this.isDraggingCam) {
+          this.showcaseYaw += dt * 0.24;
+        }
+        const r = 19.5 * this.showcaseZoom;
+        const elev = THREE.MathUtils.clamp(this.showcasePitch, 0.03, 0.85);
+        _vA.set(
+          Math.sin(this.showcaseYaw) * Math.cos(elev) * r,
+          2.6 + Math.sin(elev) * r,
+          -2.5 + Math.cos(this.showcaseYaw) * Math.cos(elev) * r
+        );
+        _vB.set(0, 2.35, -3.5);
+      } else {
+        const pan = Math.sin(this.simTimeSec * 0.22) * 14;
+        _vA.set(17 + Math.cos(this.simTimeSec * 0.15) * 6, 8.2, 22 + pan * 0.6);
+        _vB.set(-1.5, 2.6, -14);
+      }
       leadCarGroup.localToWorld(_vA);
       leadCarGroup.localToWorld(_vB);
       this.camera.position.copy(_vA);
@@ -3530,12 +3727,15 @@ export class DhakaMetroEngine {
       }
     }
 
+    const equippedTrain = getLiveryById(this.currentSave.equippedLivery);
+    const trainMaxKmh = equippedTrain.topSpeedKmh;
+
     // ATO (Automatic Train Operation / CBTC Autopilot + Signal Hold compliance) smooth driving controller
     if (this.atoEnabled && !this.eBrakeActive) {
       const nextIdx = this.getNextStationIndex();
       const targetSt = STATIONS[nextIdx] ?? STATIONS[STATIONS.length - 1];
       const distRemaining = targetSt.distanceM - this.zMeters;
-      const limitKmhNow = getSpeedLimitAtZ(this.zMeters);
+      const limitKmhNow = getSpeedLimitAtZ(this.zMeters, trainMaxKmh);
 
       if (this.doorsOpen) {
         this.notch = 0;
@@ -3560,7 +3760,7 @@ export class DhakaMetroEngine {
             ? Math.max(0, this.signalDistanceM - 16)
             : Infinity;
         const effectiveStopDist = Math.min(Math.max(0, distRemaining - 0.1), redStopDist);
-        const targetStopMs = Math.sqrt(Math.max(0, 2 * 0.84 * effectiveStopDist));
+        const targetStopMs = Math.sqrt(Math.max(0, 2 * 1.18 * effectiveStopDist));
         const maxCruiseMs = (limitKmhNow - 3) / 3.6;
         const desiredMs = Math.min(maxCruiseMs, targetStopMs);
         const errMs = desiredMs - this.speedMs;
@@ -3593,8 +3793,10 @@ export class DhakaMetroEngine {
     const baseWetGrip = WEATHER_META[this.weather].wetGrip;
     const wetGrip = this.sandActive ? Math.max(baseWetGrip, 0.98) : baseWetGrip;
     const loadFactor = this.getPassengerLoadFactor();
-    const accelScale = (1 + (this.currentSave.upgrades.acceleration - 1) * 0.12) / Math.pow(loadFactor, 0.55);
-    const brakeScale = (1 + (this.currentSave.upgrades.braking - 1) * 0.14) / Math.pow(loadFactor, 0.65);
+    const trainAccelBoost = 0.85 + (equippedTrain.accelRating / 100) * 0.4;
+    const trainBrakeBoost = 0.88 + (equippedTrain.brakeRating / 100) * 0.45;
+    const accelScale = ((1 + (this.currentSave.upgrades.acceleration - 1) * 0.12) * trainAccelBoost) / Math.pow(loadFactor, 0.5);
+    const brakeScale = ((1 + (this.currentSave.upgrades.braking - 1) * 0.14) * trainBrakeBoost) / Math.pow(loadFactor, 0.55);
 
     const rawInput = this.controlMode === 'pro' ? this.notch / 4 : this.casualThrottle;
 
@@ -3615,7 +3817,7 @@ export class DhakaMetroEngine {
     const slipGripFactor = this.wheelSlipActive ? (slipAssist ? 0.68 : 0.42) : 1.0;
 
     // Optional ATP Auto-Protect braking intervention on severe overspeed / red signal approach
-    const limitKmhPre = getSpeedLimitAtZ(this.zMeters);
+    const limitKmhPre = getSpeedLimitAtZ(this.zMeters, trainMaxKmh);
     const speedKmhPre = Math.abs(this.speedMs * 3.6);
     let atpOverrideBrake = 0;
     if (this.currentSave.settings.atpAutoProtect) {
@@ -3627,10 +3829,13 @@ export class DhakaMetroEngine {
     }
 
     let accelMs2 = 0;
+    let targetBrakeBar = 0;
     const dirSign = this.direction === 'FWD' ? 1 : -1;
 
     if (this.eBrakeActive) {
-      const decel = 1.95 * brakeScale * wetGrip;
+      // High-power instant Emergency Brake (stops from 90 km/h in ~85m)
+      const decel = 3.85 * brakeScale * wetGrip;
+      targetBrakeBar = 5.0;
       if (Math.abs(this.speedMs) > 0.05) {
         accelMs2 = -Math.sign(this.speedMs) * decel;
       } else {
@@ -3642,30 +3847,36 @@ export class DhakaMetroEngine {
       }
     } else if (atpOverrideBrake > 0 && Math.abs(this.speedMs) > 0.2) {
       this.announcedEBrake = false;
-      accelMs2 = -Math.sign(this.speedMs) * (atpOverrideBrake * 1.45 * brakeScale * wetGrip);
+      targetBrakeBar = 2.4 + atpOverrideBrake * 1.4;
+      accelMs2 = -Math.sign(this.speedMs) * (atpOverrideBrake * 2.25 * brakeScale * wetGrip);
       if (this.errorBannerTimer <= 0) {
         this.showWarning('ATP AUTO-PROTECT: Speed Controlled');
       }
     } else if (this.doorsOpen) {
       this.announcedEBrake = false;
+      targetBrakeBar = 1.8;
       this.speedMs = 0;
       if (rawInput > 0.05 && this.errorBannerTimer <= 0) {
         this.showWarning('Close doors before accelerating');
       }
     } else if (rawInput > 0) {
       this.announcedEBrake = false;
+      targetBrakeBar = 0;
       if (!this.pantographUp) {
         accelMs2 = 0;
         if (this.errorBannerTimer <= 0) {
           this.showWarning('Pantograph DOWN — Raise PANTO for 1500V DC traction');
         }
       } else {
-        accelMs2 = rawInput * 1.15 * accelScale * wetGrip * slipGripFactor * dirSign;
+        accelMs2 = rawInput * 1.24 * accelScale * wetGrip * slipGripFactor * dirSign;
         this.energyUsedKwh += Math.abs(accelMs2 * this.speedMs) * 0.0085 * dt;
       }
     } else if (rawInput < 0) {
+      // Progressive electro-pneumatic Hard Service Braking (B1..B4)
       this.announcedEBrake = false;
-      const decel = Math.abs(rawInput) * 1.38 * brakeScale * wetGrip;
+      const brakeFrac = Math.abs(rawInput);
+      targetBrakeBar = 0.8 + brakeFrac * 3.4;
+      const decel = (Math.pow(brakeFrac, 1.12) * 2.85 + 0.14) * brakeScale * wetGrip;
       if (Math.abs(this.speedMs) > 0.04) {
         accelMs2 = -Math.sign(this.speedMs) * decel;
         if (this.pantographUp && Math.abs(this.speedMs) > 2.2) {
@@ -3679,24 +3890,48 @@ export class DhakaMetroEngine {
       accelMs2 = -Math.sign(this.speedMs) * 0.08;
     }
 
+    this.brakeCylinderBar = THREE.MathUtils.damp(this.brakeCylinderBar, targetBrakeBar, 9, dt);
+
     // Track passenger ride comfort based on smooth acceleration/braking jerk
     const jerk = Math.abs(accelMs2 - this.lastAccelMs2);
-    if (jerk > 1.65 && Math.abs(this.speedMs) > 2) {
-      this.comfortScore = Math.max(40, this.comfortScore - jerk * 1.4);
+    if (jerk > 2.4 && Math.abs(this.speedMs) > 2) {
+      this.comfortScore = Math.max(40, this.comfortScore - jerk * 1.15);
     } else {
       this.comfortScore = Math.min(100, this.comfortScore + dt * 0.45);
     }
     this.lastAccelMs2 = accelMs2;
 
     // Aerodynamic + rolling resistance
-    const drag = this.speedMs * Math.abs(this.speedMs) * 0.00048 + Math.sign(this.speedMs) * 0.022;
+    const drag = this.speedMs * Math.abs(this.speedMs) * 0.00045 + Math.sign(this.speedMs) * 0.022;
     if (Math.abs(this.speedMs) > 0.01 || Math.abs(accelMs2) > 0) {
       this.speedMs += (accelMs2 - (Math.abs(this.speedMs) > 0.05 ? drag : 0)) * dt;
     }
     if (Math.abs(this.speedMs) < 0.04 && rawInput <= 0) {
       this.speedMs = 0;
     }
-    this.speedMs = THREE.MathUtils.clamp(this.speedMs, -9.5, 28.5);
+    this.speedMs = THREE.MathUtils.clamp(this.speedMs, -9.5, trainMaxKmh / 3.6 + 1.2);
+
+    // Precision Stop Assist Telemetry (real stopping distance, ETA, and recommended notch)
+    const absV = Math.abs(this.speedMs);
+    const serviceB4Decel = Math.max(1.2, 2.55 * brakeScale * wetGrip);
+    this.stoppingDistanceM = (absV * absV) / (2 * serviceB4Decel);
+    const nextIdxTelemetry = this.getNextStationIndex();
+    const targetStTelemetry = STATIONS[nextIdxTelemetry] ?? STATIONS[STATIONS.length - 1];
+    const distToStopTelemetry = Math.max(0, targetStTelemetry.distanceM - this.zMeters);
+    this.etaSeconds = absV > 0.4 ? Math.round(distToStopTelemetry / absV) : 0;
+
+    if (this.doorsOpen || (distToStopTelemetry < 1.2 && absV < 0.6)) {
+      this.recommendedNotch = 0;
+    } else if (distToStopTelemetry < Math.max(22, this.stoppingDistanceM * 1.18)) {
+      const ratio = this.stoppingDistanceM / Math.max(1, distToStopTelemetry);
+      this.recommendedNotch = ratio > 1.1 ? -4 : ratio > 0.88 ? -3 : ratio > 0.65 ? -2 : -1;
+    } else if (absV * 3.6 > limitKmhPre - 2) {
+      this.recommendedNotch = absV * 3.6 > limitKmhPre + 3 ? -2 : 0;
+    } else if (distToStopTelemetry > 120 && absV * 3.6 < limitKmhPre - 15) {
+      this.recommendedNotch = 4;
+    } else {
+      this.recommendedNotch = 0;
+    }
 
     const prevZ = this.zMeters;
     const minClampZ = this.isShuntingMode ? DEPOT_START_Z_M - 15 : 0;
@@ -3744,7 +3979,7 @@ export class DhakaMetroEngine {
 
     // Track overspeed penalty & live ATP alarm state
     const speedKmh = Math.abs(this.speedMs * 3.6);
-    const limitKmh = getSpeedLimitAtZ(this.zMeters);
+    const limitKmh = getSpeedLimitAtZ(this.zMeters, trainMaxKmh);
     const isOver = speedKmh > limitKmh + 2;
     if (isOver) {
       this.overspeedSeconds += dt;
@@ -4164,11 +4399,14 @@ export class DhakaMetroEngine {
     );
     const scheduleDeltaSec = Math.round(this.runElapsedSec - progressFrac * this.scheduledArrivalSec);
 
+    const equippedTrain = getLiveryById(this.currentSave.equippedLivery);
+    const activeLimitKmh = getSpeedLimitAtZ(this.zMeters, equippedTrain.topSpeedKmh);
+
     const snap: HudSnapshot = {
       screen: this.screen,
       zMeters: this.zMeters,
       speedKmh: Math.abs(this.speedMs * 3.6),
-      speedLimitKmh: getSpeedLimitAtZ(this.zMeters),
+      speedLimitKmh: activeLimitKmh,
       notch: this.notch,
       casualThrottle: this.casualThrottle,
       direction: this.direction,
@@ -4193,7 +4431,7 @@ export class DhakaMetroEngine {
       readyToDepart: this.servedStations.has(nearIdx) && !this.doorsOpen && totalStops > 0,
       clockText: `${hh}:${mm}:${ss}`,
       scheduleDeltaSec,
-      isOverspeeding: Math.abs(this.speedMs * 3.6) > getSpeedLimitAtZ(this.zMeters) + 2,
+      isOverspeeding: Math.abs(this.speedMs * 3.6) > activeLimitKmh + 2,
       sessionTaka: this.sessionTaka,
       sessionFareTaka: this.sessionFareTaka,
       sessionAncillaryTaka: this.sessionAncillaryTaka,
@@ -4241,6 +4479,12 @@ export class DhakaMetroEngine {
       stationSide: nextSt.side,
       timeOfDay: this.timeOfDay,
       weatherCondition: this.weatherCondition,
+      brakeCylinderBar: Number(this.brakeCylinderBar.toFixed(2)),
+      stoppingDistanceM: Math.round(this.stoppingDistanceM),
+      recommendedNotch: this.recommendedNotch,
+      etaSeconds: this.etaSeconds,
+      equippedTrainId: equippedTrain.id,
+      hudAccent: equippedTrain.hudAccent,
     };
     this.callbacks.onHudUpdate(snap);
   }
@@ -4821,6 +5065,31 @@ export class DhakaMetroEngine {
     if (this.bloomPass) {
       this.bloomPass.strength = timeOfDay === 'night' || isWet ? 0.4 : 0.22;
     }
+
+    if (this.skylineNearMat && this.skylineFarMat) {
+      const skyTint =
+        timeOfDay === 'night'
+          ? 0x162235
+          : timeOfDay === 'sunset'
+            ? 0x7a4842
+            : isWet
+              ? 0x5c6e78
+              : 0xb9cfe0;
+      this.skylineNearMat.color.setHex(skyTint);
+      this.skylineFarMat.color.setHex(skyTint);
+      this.skylineNearMat.emissiveIntensity = timeOfDay === 'night' ? 1.15 : timeOfDay === 'sunset' ? 0.48 : 0.04;
+      this.skylineFarMat.emissiveIntensity = timeOfDay === 'night' ? 0.85 : timeOfDay === 'sunset' ? 0.34 : 0.03;
+    }
+
+    if (this.sunShaftsGroup && this.sunShaftMat) {
+      const showShafts = weatherCondition === 'clear' && timeOfDay !== 'night';
+      this.sunShaftsGroup.visible = showShafts;
+      if (showShafts) {
+        this.sunShaftMat.color.setHex(timeOfDay === 'sunset' ? 0xffb36c : 0xfff0c2);
+        this.sunShaftMat.opacity = timeOfDay === 'sunset' ? 0.07 : 0.05;
+      }
+    }
+
     this.pushHudSnapshot(true);
   }
 
@@ -4832,6 +5101,29 @@ export class DhakaMetroEngine {
     this.accentStripeMat.color.set(livery.accentStripeHex);
     this.roofMat.color.set(livery.roofHex);
     this.cabFrameMat.color.set(livery.cabFrameHex);
+    if (this.ledStripMat) {
+      this.ledStripMat.color.set(livery.ledStripHex);
+      this.ledStripMat.emissive.set(livery.ledStripHex);
+      this.ledStripMat.emissiveIntensity =
+        livery.id === 'cyber_maglev' ? 1.65 : livery.id === 'sonar_bangla' ? 1.1 : 0.65;
+    }
+  }
+
+  public setShowcaseMode(active: boolean, previewTrainId?: LiveryId): void {
+    this.showcaseActive = active;
+    if (active) {
+      if (previewTrainId) {
+        this.applyLivery(getLiveryById(previewTrainId));
+      }
+    } else {
+      this.applyLivery(getLiveryById(this.currentSave.equippedLivery));
+      this.showcaseZoom = 1.0;
+    }
+  }
+
+  public previewHorn(style: HornStyleId): void {
+    this.audio.unlock();
+    this.audio.previewHorn(style);
   }
 
   public syncSave(save: PlayerSave): void {
@@ -4844,7 +5136,10 @@ export class DhakaMetroEngine {
       save.settings.announcementLang ?? 'both',
       save.settings.paVoiceStyle ?? 'studio'
     );
-    this.applyLivery(getLiveryById(save.equippedLivery));
+    this.audio.setHornStyle(save.equippedHorn ?? getHornById('standard').id);
+    if (!this.showcaseActive) {
+      this.applyLivery(getLiveryById(save.equippedLivery));
+    }
     if (save.settings.graphicsQuality && save.settings.graphicsQuality !== 'auto') {
       this.applyQualityTier(save.settings.graphicsQuality);
     }
@@ -5012,7 +5307,7 @@ export class DhakaMetroEngine {
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
-    if (this.screen === 'menu') return;
+    if (this.screen === 'menu' && !this.showcaseActive) return;
     try {
       this.renderer.domElement.setPointerCapture(e.pointerId);
     } catch {
@@ -5034,7 +5329,7 @@ export class DhakaMetroEngine {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
-    if (this.screen === 'menu') return;
+    if (this.screen === 'menu' && !this.showcaseActive) return;
     if (!this.activePointers.has(e.pointerId)) return;
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -5044,7 +5339,11 @@ export class DhakaMetroEngine {
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       if (this.lastPinchDist > 10 && dist > 10) {
         const ratio = this.lastPinchDist / dist;
-        this.orbitZoom = THREE.MathUtils.clamp(this.orbitZoom * ratio, 0.55, 1.9);
+        if (this.screen === 'menu' && this.showcaseActive) {
+          this.showcaseZoom = THREE.MathUtils.clamp(this.showcaseZoom * ratio, 0.65, 1.85);
+        } else {
+          this.orbitZoom = THREE.MathUtils.clamp(this.orbitZoom * ratio, 0.55, 1.9);
+        }
       }
       this.lastPinchDist = dist;
       return;
@@ -5060,6 +5359,11 @@ export class DhakaMetroEngine {
     this.lastPointerY = e.clientY;
 
     const sens = 0.0062;
+    if (this.screen === 'menu' && this.showcaseActive) {
+      this.showcaseYaw -= dx * sens * 1.25;
+      this.showcasePitch = THREE.MathUtils.clamp(this.showcasePitch + dy * sens, 0.03, 0.85);
+      return;
+    }
     if (this.cameraMode === 'cab' || this.cameraMode === 'desk') {
       this.lookYaw = THREE.MathUtils.clamp(this.lookYaw - dx * sens, -1.9, 1.9);
       this.lookPitch = THREE.MathUtils.clamp(this.lookPitch - dy * sens, -0.58, 0.62);
@@ -5147,9 +5451,13 @@ export class DhakaMetroEngine {
   };
 
   private handleWheel = (e: WheelEvent): void => {
-    if (this.screen === 'menu') return;
+    if (this.screen === 'menu' && !this.showcaseActive) return;
     e.preventDefault();
-    this.orbitZoom = THREE.MathUtils.clamp(this.orbitZoom + e.deltaY * 0.001, 0.55, 1.9);
+    if (this.screen === 'menu' && this.showcaseActive) {
+      this.showcaseZoom = THREE.MathUtils.clamp(this.showcaseZoom + e.deltaY * 0.001, 0.65, 1.85);
+    } else {
+      this.orbitZoom = THREE.MathUtils.clamp(this.orbitZoom + e.deltaY * 0.001, 0.55, 1.9);
+    }
   };
 
   public dispose(): void {

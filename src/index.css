@@ -78,6 +78,24 @@ body,
     0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
+.cockpit-panel[data-accent="gold"] {
+  border-color: rgba(245, 158, 11, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(251, 191, 36, 0.16),
+    0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.cockpit-panel[data-accent="violet"] {
+  border-color: rgba(168, 85, 247, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(192, 132, 252, 0.18),
+    0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.cockpit-panel[data-accent="emerald"] {
+  border-color: rgba(16, 185, 129, 0.38);
+}
+
 .cockpit-panel-emerald {
   background-color: rgba(4, 18, 17, var(--hud-opacity, 0.92));
   border: 1px solid rgba(16, 185, 129, 0.38);

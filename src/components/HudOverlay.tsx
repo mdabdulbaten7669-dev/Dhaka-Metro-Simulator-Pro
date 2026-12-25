@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   FastForward,
+  Gauge,
   Lamp,
   Lightbulb,
   ListChecks,
@@ -28,6 +29,7 @@ import {
   Sparkles,
   Sun,
   Sunset,
+  TrainFront,
   TriangleAlert,
   Users,
   Volume2,
@@ -35,7 +37,7 @@ import {
   Wind,
   Zap,
 } from 'lucide-react';
-import { STATIONS } from '../game/mrtData';
+import { STATIONS, TOTAL_LINE_LENGTH_M } from '../game/mrtData';
 import type {
   CameraMode,
   ControlMode,
@@ -155,6 +157,33 @@ export function HudOverlay({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const leverTrackRef = useRef<HTMLDivElement | null>(null);
   const [leverDragging, setLeverDragging] = useState(false);
+  const [bstClock, setBstClock] = useState<{ time: string; date: string }>({ time: '--:--:--', date: 'Dhaka' });
+
+  useEffect(() => {
+    const updateBst = () => {
+      try {
+        const now = new Date();
+        const time = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Dhaka',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        }).format(now);
+        const date = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Dhaka',
+          day: '2-digit',
+          month: 'short',
+        }).format(now);
+        setBstClock({ time, date });
+      } catch {
+        setBstClock({ time: hud.clockText, date: 'BST' });
+      }
+    };
+    updateBst();
+    const id = window.setInterval(updateBst, 1000);
+    return () => window.clearInterval(id);
+  }, [hud.clockText]);
 
   const completedTasks = hud.driverTasks.filter((t) => t.completed).length;
   const totalTasks = hud.driverTasks.length;
@@ -178,10 +207,15 @@ export function HudOverlay({
       ? `${Math.max(0, Math.round(hud.distanceToNextM))} m`
       : `${(hud.distanceToNextM / 1000).toFixed(2)} km`;
 
+  const etaMin = Math.floor(hud.etaSeconds / 60);
+  const etaSec = hud.etaSeconds % 60;
+  const etaText = hud.etaSeconds > 0 ? `${etaMin}:${String(etaSec).padStart(2, '0')}` : '--:--';
+  const lineProgressPct = Math.max(0, Math.min(100, (hud.zMeters / TOTAL_LINE_LENGTH_M) * 100));
+
   const showSpeedGuide = save.settings.showSpeedGuide ?? true;
   const showEnergyMonitor = save.settings.showEnergyMonitor ?? true;
-  const showStopGuide = showSpeedGuide && !hud.doorsOpen && hud.distanceToNextM > -18 && hud.distanceToNextM < 120;
-  const markerPercent = Math.max(0, Math.min(100, ((120 - hud.distanceToNextM) / 138) * 100));
+  const showStopGuide = showSpeedGuide && !hud.doorsOpen && hud.distanceToNextM > -18 && hud.distanceToNextM < 140;
+  const markerPercent = Math.max(0, Math.min(100, ((140 - hud.distanceToNextM) / 158) * 100));
 
   const cycleWeather = () => {
     const order: WeatherPreset[] = ['morning', 'sunset', 'night', 'monsoon'];
@@ -240,8 +274,16 @@ export function HudOverlay({
         ? `B${Math.abs(hud.notch)}`
         : 'N';
 
+  const recNotchLabel =
+    hud.recommendedNotch > 0
+      ? `P${hud.recommendedNotch}`
+      : hud.recommendedNotch < 0
+        ? `B${Math.abs(hud.recommendedNotch)}`
+        : 'N';
+
   const leverThumbTopPct = ((4 - (hud.eBrakeActive ? -4 : hud.notch)) / 8) * 100;
-  const speedFrac = Math.min(1, hud.speedKmh / 100);
+  const speedMaxScale = Math.max(100, hud.speedLimitKmh + 10);
+  const speedFrac = Math.min(1, hud.speedKmh / speedMaxScale);
   const speedArcDash = 113; // ~180 deg arc for r=36
 
   const doorSideBadge =
@@ -269,14 +311,20 @@ export function HudOverlay({
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between safe-pad">
-      {/* TOP TELEMETRY PERIMETER & ROUTE TRACKER */}
+      {/* TOP TELEMETRY PERIMETER & HORIZONTAL LCD ROUTE MAP */}
       <div className="flex flex-col gap-1.5">
         <div className="flex items-start justify-between gap-2">
-          {/* Top-Left: Cockpit Telemetry */}
-          <div className="pointer-events-auto flex items-center gap-2 px-3 py-2 rounded-xl cockpit-panel text-xs">
+          {/* Top-Left: Live Dhaka BST Clock & Telemetry */}
+          <div
+            data-accent={hud.hudAccent}
+            className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded-xl cockpit-panel text-xs"
+          >
             <div className="flex items-center gap-1.5 font-mono-tab text-white font-bold">
-              <Clock className="w-3.5 h-3.5 text-cyan-400" />
-              <span>{hud.clockText}</span>
+              <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span>{bstClock.time}</span>
+              <span className="hidden sm:inline text-[10px] text-cyan-300/80 font-normal">
+                BST · {bstClock.date}
+              </span>
             </div>
             <span className="text-cyan-500/35">|</span>
             <span className={`font-mono-tab font-semibold whitespace-nowrap ${scheduleColor}`}>
@@ -297,18 +345,17 @@ export function HudOverlay({
                 </span>
               </>
             )}
-            <span className="text-cyan-500/35 hidden xl:inline">|</span>
-            <span className="hidden xl:inline font-mono-tab text-[10px] text-cyan-300/80 uppercase">
-              {hud.activeQualityTier} · {hud.fpsEstimate}fps
-            </span>
             <span className="text-cyan-500/35 hidden sm:inline">|</span>
             <span className="font-display font-bold text-amber-300 tabular-nums hidden sm:inline">
               ৳ {(walletTaka + hud.sessionTaka).toLocaleString()}
             </span>
           </div>
 
-          {/* Top-Center: Next Station Radar + Door Side Badge */}
-          <div className="pointer-events-auto px-3.5 py-1.5 rounded-xl cockpit-panel-emerald flex items-center gap-3 min-w-0 max-w-[46vw]">
+          {/* Top-Center: Next Station Header + ETA + Door Side */}
+          <div
+            data-accent={hud.hudAccent}
+            className="pointer-events-auto px-3.5 py-1.5 rounded-xl cockpit-panel-emerald flex items-center gap-3 min-w-0 max-w-[46vw]"
+          >
             <div className="min-w-0 text-center">
               <div className="flex items-center justify-center gap-2 text-xs sm:text-sm font-display font-bold text-white truncate">
                 {hud.isExpressMode && (
@@ -332,7 +379,8 @@ export function HudOverlay({
                       ? 'IN PLATFORM ZONE'
                       : `NEXT: ${distText}`}
                 </span>
-                <span className="hidden sm:inline px-1.5 py-0.2 rounded bg-cyan-500/15 border border-cyan-400/35 text-[9px] text-cyan-200">
+                <span className="hidden md:inline text-cyan-300/85">ETA {etaText}</span>
+                <span className="hidden sm:inline px-1.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-[9px] text-cyan-200">
                   {doorSideBadge}
                 </span>
                 {hud.inStationZone && hud.stopErrorM !== null && (
@@ -401,52 +449,105 @@ export function HudOverlay({
           </div>
         </div>
 
-        {/* 16-Station MRT Line-6 Live Progress Strip */}
-        <div className="mx-auto flex items-center gap-1.5 px-3 py-1 rounded-full cockpit-panel">
-          {STATIONS.map((st) => {
-            const served = hud.servedStations.includes(st.index);
-            const isNext = st.index === hud.nextStationIndex;
-            const inRange = st.index >= hud.startStationIndex && st.index <= hud.endStationIndex;
-            const isScheduledStop = !hud.isExpressMode || hud.stoppingStations.includes(st.index);
-            return (
+        {/* Authentic Horizontal MRT-06 Overhead LCD Route Map with Live Train Marker */}
+        <div
+          data-accent={hud.hudAccent}
+          className="w-full max-w-5xl mx-auto px-3 py-1.5 rounded-xl cockpit-panel"
+        >
+          <div className="relative flex items-center justify-between gap-0.5">
+            {/* Base track line + live progress fill */}
+            <div className="absolute left-3 right-3 top-[6px] h-[3px] rounded-full bg-cyan-950/90 pointer-events-none">
               <div
-                key={st.id}
-                title={`${st.nameEn} (${st.nameBn})${!isScheduledStop && inRange ? ' · Express Skip' : ''}`}
-                className={`rounded-full ${
-                  isNext
-                    ? 'w-2.5 h-2.5 bg-cyan-300'
-                    : served
-                      ? 'w-2 h-2 bg-emerald-400'
-                      : inRange && isScheduledStop
-                        ? 'w-1.5 h-1.5 bg-white/45'
-                        : inRange
-                          ? 'w-1 h-1 bg-amber-300/30'
-                          : 'w-1 h-1 bg-white/15'
-                }`}
+                className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-[width] duration-200"
+                style={{ width: `${lineProgressPct}%` }}
               />
-            );
-          })}
+            </div>
+            {/* Live moving MRT train dot */}
+            <div
+              className="absolute top-[1px] -ml-2 z-20 pointer-events-none transition-[left] duration-200"
+              style={{ left: `calc(12px + ${lineProgressPct / 100} * (100% - 24px))` }}
+              title="Live Train Position"
+            >
+              <div className="w-3.5 h-3.5 rounded-full bg-amber-300 border-2 border-[#031016] flex items-center justify-center">
+                <TrainFront className="w-2 h-2 text-[#031016]" />
+              </div>
+            </div>
+
+            {STATIONS.map((st) => {
+              const served = hud.servedStations.includes(st.index);
+              const isNext = st.index === hud.nextStationIndex;
+              const inRange = st.index >= hud.startStationIndex && st.index <= hud.endStationIndex;
+              const isScheduledStop = !hud.isExpressMode || hud.stoppingStations.includes(st.index);
+              return (
+                <div
+                  key={st.id}
+                  title={`${st.nameEn} (${st.nameBn})${!isScheduledStop && inRange ? ' · Express Skip' : ''}`}
+                  className="relative z-10 flex flex-col items-center min-w-0 flex-1"
+                >
+                  <div
+                    className={`w-2.5 h-2.5 rounded-full border ${
+                      isNext
+                        ? 'bg-cyan-300 border-white scale-110'
+                        : served
+                          ? 'bg-emerald-400 border-emerald-100'
+                          : inRange && isScheduledStop
+                            ? 'bg-[#08222e] border-cyan-300/60'
+                            : 'bg-[#041016] border-white/20 opacity-50'
+                    }`}
+                  />
+                  <span
+                    className={`mt-0.5 text-[8px] sm:text-[9px] font-mono-tab leading-none truncate ${
+                      isNext
+                        ? 'text-cyan-200 font-bold'
+                        : served
+                          ? 'text-emerald-300'
+                          : inRange
+                            ? 'text-white/70'
+                            : 'text-white/30'
+                    }`}
+                  >
+                    {st.code}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Second Row: Tasks · Live PA LED Strip · Track Signal Aspect */}
+        {/* Second Row (Top-Left & Top-Right Perimeter Badges Only — Center Screen Stays 100% Clear!) */}
         <div className="flex items-start justify-between gap-2 relative">
-          <div className="pointer-events-auto flex flex-col items-start gap-1">
-            {totalTasks > 0 && (
-              <button
-                type="button"
-                onClick={() => setTasksOpen((v) => !v)}
-                className={`min-h-[38px] px-3 rounded-xl border flex items-center gap-1.5 text-xs font-bold cursor-pointer transition-colors ${
-                  tasksOpen
-                    ? 'bg-cyan-500 border-cyan-200 text-[#031016]'
-                    : 'cockpit-panel text-cyan-100 hover:text-white'
-                }`}
-              >
-                <ListChecks className="w-4 h-4 text-amber-300 shrink-0" />
-                <span className="font-mono-tab">
-                  Tasks {completedTasks}/{totalTasks}
-                </span>
-              </button>
-            )}
+          {/* Top-Left Perimeter Stack: Tasks + Stop Grade + Task Complete + Notice */}
+          <div className="pointer-events-auto flex flex-col items-start gap-1.5 max-w-[44vw]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {totalTasks > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTasksOpen((v) => !v)}
+                  className={`min-h-[36px] px-3 rounded-xl border flex items-center gap-1.5 text-xs font-bold cursor-pointer transition-colors ${
+                    tasksOpen
+                      ? 'bg-cyan-500 border-cyan-200 text-[#031016]'
+                      : 'cockpit-panel text-cyan-100 hover:text-white'
+                  }`}
+                >
+                  <ListChecks className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span className="font-mono-tab">
+                    Tasks {completedTasks}/{totalTasks}
+                  </span>
+                </button>
+              )}
+
+              {hud.taskToast && (
+                <div className="pointer-events-none px-3 py-1.5 rounded-xl cockpit-panel border-amber-400/75 flex items-center gap-2">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-[11px] font-display font-bold text-white truncate">
+                    {hud.taskToast.title}
+                  </span>
+                  <span className="font-display text-[11px] font-extrabold text-amber-300 tabular-nums shrink-0">
+                    +৳{hud.taskToast.rewardTaka}
+                  </span>
+                </div>
+              )}
+            </div>
 
             {tasksOpen && totalTasks > 0 && (
               <div className="w-68 sm:w-76 p-2.5 rounded-xl cockpit-panel space-y-1.5">
@@ -497,216 +598,203 @@ export function HudOverlay({
                 })}
               </div>
             )}
+
+            {stopToast && (
+              <div className="pointer-events-none px-3.5 py-2 rounded-xl cockpit-panel border-amber-400/60">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`font-display text-sm font-extrabold ${
+                      stopToast.grade === 'PERFECT'
+                        ? 'text-amber-300'
+                        : stopToast.grade === 'GOOD'
+                          ? 'text-emerald-300'
+                          : 'text-white'
+                    }`}
+                  >
+                    {stopToast.grade} (±{stopToast.errorM.toFixed(2)}m)
+                  </span>
+                  <span className="font-display text-xs font-bold text-amber-300 tabular-nums">
+                    +৳{stopToast.bonusTaka}
+                  </span>
+                </div>
+                {hud.lastCardTapEvent && hud.lastCardTapEvent.stationNameEn === stopToast.stationNameEn && (
+                  <div className="flex items-center gap-2 text-[10px] font-mono-tab text-cyan-100/85 mt-0.5">
+                    <span className="text-emerald-300">RP:{hud.lastCardTapEvent.rapidPassCount}</span>
+                    <span className="text-cyan-300">SJT:{hud.lastCardTapEvent.sjtCount}</span>
+                    <span>Fare:+৳{hud.lastCardTapEvent.fareRevenueTaka}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {hud.cabSwitchNotice && (
+              <div className="pointer-events-none px-3 py-1 rounded-xl cockpit-panel text-cyan-100 text-[11px] font-mono-tab flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span>{hud.cabSwitchNotice}</span>
+              </div>
+            )}
+
+            {hud.errorBanner && (
+              <div className="pointer-events-none px-3 py-1.5 rounded-xl cockpit-panel-emerald text-emerald-100 text-[11px] font-semibold flex items-center gap-1.5">
+                {hud.isExpressMode && <FastForward className="w-3.5 h-3.5 text-amber-300 shrink-0" />}
+                <span>{hud.errorBanner}</span>
+              </div>
+            )}
           </div>
 
+          {/* Top-Center Compact PA Ticker (stays tucked at very top edge) */}
           {hud.activeAnnouncement && (
-            <div className="flex-1 max-w-xl mx-auto px-3.5 py-2 rounded-xl cockpit-panel border-amber-400/50 flex items-center gap-2.5">
-              <Megaphone className="w-4 h-4 text-amber-300 shrink-0" />
-              <div className="min-w-0 flex-1 leading-snug">
-                <div className="font-bengali text-[12px] font-semibold text-amber-200 truncate">
+            <div className="hidden sm:flex flex-1 max-w-md mx-auto px-3 py-1.5 rounded-xl cockpit-panel border-amber-400/50 items-center gap-2">
+              <Megaphone className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <div className="min-w-0 flex-1 leading-tight">
+                <div className="font-bengali text-[11px] font-semibold text-amber-200 truncate">
                   {hud.activeAnnouncement.textBn}
                 </div>
-                <div className="text-[11px] text-cyan-100/90 truncate">{hud.activeAnnouncement.textEn}</div>
+                <div className="text-[10px] text-cyan-100/90 truncate">{hud.activeAnnouncement.textEn}</div>
               </div>
             </div>
           )}
 
-          {/* Track Signal Aspect Indicator */}
-          <div className="pointer-events-auto flex items-center gap-2 px-3 py-2 rounded-xl cockpit-panel shrink-0">
-            <span
-              className={`w-3 h-3 rounded-full ${
-                hud.signalAspect === 'red'
-                  ? 'bg-red-500'
-                  : hud.signalAspect === 'yellow'
-                    ? 'bg-amber-400'
-                    : 'bg-emerald-400'
-              }`}
-            />
-            <span className="font-mono-tab text-[11px] font-bold text-white uppercase">
-              {hud.signalAspect === 'red' ? 'STOP' : hud.signalAspect === 'yellow' ? 'CAUTION' : 'CLEAR'}
-            </span>
-            {hud.signalDistanceM !== null && (
-              <span className="font-mono-tab text-[11px] text-amber-200">{Math.round(hud.signalDistanceM)}m</span>
+          {/* Top-Right Perimeter Stack: Signal Aspect + ATP Alarm Badge */}
+          <div className="pointer-events-none flex flex-col items-end gap-1.5 shrink-0">
+            <div className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded-xl cockpit-panel">
+              <span
+                className={`w-3 h-3 rounded-full ${
+                  hud.signalAspect === 'red'
+                    ? 'bg-red-500'
+                    : hud.signalAspect === 'yellow'
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
+                }`}
+              />
+              <span className="font-mono-tab text-[11px] font-bold text-white uppercase">
+                {hud.signalAspect === 'red' ? 'STOP' : hud.signalAspect === 'yellow' ? 'CAUTION' : 'CLEAR'}
+              </span>
+              {hud.signalDistanceM !== null && (
+                <span className="font-mono-tab text-[11px] text-amber-200">{Math.round(hud.signalDistanceM)}m</span>
+              )}
+            </div>
+
+            {hud.atpAlarm !== 'none' && (
+              <div
+                className={`px-3 py-1.5 rounded-xl border flex items-center gap-1.5 text-[11px] font-display font-bold ${
+                  hud.atpAlarm === 'red_signal' || hud.atpAlarm === 'ebrake'
+                    ? 'bg-red-950/95 border-red-400 text-red-100'
+                    : hud.atpAlarm === 'wheel_slip'
+                      ? 'bg-amber-950/95 border-amber-400 text-amber-100'
+                      : 'bg-orange-950/95 border-orange-400 text-orange-100'
+                }`}
+              >
+                <TriangleAlert className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {hud.atpAlarm === 'red_signal'
+                    ? `RED SIGNAL (${hud.signalDistanceM !== null ? `${Math.round(hud.signalDistanceM)}m` : 'STOP'})`
+                    : hud.atpAlarm === 'wheel_slip'
+                      ? 'WHEEL SLIP — TAP SAND'
+                      : hud.atpAlarm === 'ebrake'
+                        ? 'E-BRAKE APPLIED'
+                        : `OVERSPEED (MAX ${hud.speedLimitKmh})`}
+                </span>
+              </div>
             )}
           </div>
         </div>
       </div>
 
-      {/* CENTER TRANSIENT NOTICES */}
-      <div className="flex flex-col items-center gap-2 pointer-events-none">
-        {hud.taskToast && (
-          <div className="px-4 py-2 rounded-xl cockpit-panel border-amber-400/75 flex items-center gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <div className="text-xs font-display font-bold text-white">
-              TASK COMPLETE · <span className="text-cyan-200 font-semibold">{hud.taskToast.title}</span>
-            </div>
-            <span className="font-display text-xs font-extrabold text-amber-300 tabular-nums">
-              +৳ {hud.taskToast.rewardTaka}
-            </span>
-          </div>
-        )}
+      {/* CENTER CAMERA VIEWPORT KEPT COMPLETELY CLEAR! */}
+      <div className="flex-1 pointer-events-none" />
 
-        {hud.cameraMode === 'cabin' && (
-          <div className="pointer-events-auto flex items-center gap-2 px-3 py-2 rounded-xl cockpit-panel">
-            <button
-              type="button"
-              onClick={() => onWalkCabin(-1.5)}
-              disabled={hud.cabinWalkZ <= -7.6}
-              className="min-h-[40px] px-3 rounded-lg bg-[#08222e] hover:bg-cyan-800/60 disabled:opacity-40 border border-cyan-500/35 text-cyan-100 text-xs font-bold flex items-center gap-1 cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" />
-              <span>Walk Back</span>
-            </button>
-            <div className="px-2 text-center leading-tight">
-              <div className="text-[11px] font-mono-tab font-bold text-cyan-300">
-                COACH ({hud.cabinWalkZ >= 0 ? `+${hud.cabinWalkZ.toFixed(1)}` : hud.cabinWalkZ.toFixed(1)}m)
+      {/* BOTTOM PERIMETER STATUS BARS (Right above control deck: Cabin Walk, Boarding, Precision Stop Guide) */}
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-end justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
+            {hud.cameraMode === 'cabin' && (
+              <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl cockpit-panel">
+                <button
+                  type="button"
+                  onClick={() => onWalkCabin(-1.5)}
+                  disabled={hud.cabinWalkZ <= -7.6}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#08222e] hover:bg-cyan-800/60 disabled:opacity-40 border border-cyan-500/35 text-cyan-100 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Walk Back</span>
+                </button>
+                <span className="px-1.5 text-[10px] font-mono-tab font-bold text-cyan-300">
+                  COACH {hud.cabinWalkZ >= 0 ? `+${hud.cabinWalkZ.toFixed(1)}` : hud.cabinWalkZ.toFixed(1)}m
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onWalkCabin(1.5)}
+                  disabled={hud.cabinWalkZ >= 7.6}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#08222e] hover:bg-cyan-800/60 disabled:opacity-40 border border-cyan-500/35 text-cyan-100 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Walk Front</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <div className="text-[10px] text-cyan-100/70">Drag anywhere 360°</div>
-            </div>
-            <button
-              type="button"
-              onClick={() => onWalkCabin(1.5)}
-              disabled={hud.cabinWalkZ >= 7.6}
-              className="min-h-[40px] px-3 rounded-lg bg-[#08222e] hover:bg-cyan-800/60 disabled:opacity-40 border border-cyan-500/35 text-cyan-100 text-xs font-bold flex items-center gap-1 cursor-pointer"
-            >
-              <span>Walk Front</span>
-              <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
-        )}
+            )}
 
-        {hud.atpAlarm !== 'none' && (
-          <div
-            className={`px-4 py-2 rounded-xl border-2 flex items-center gap-2 text-xs font-display font-bold ${
-              hud.atpAlarm === 'red_signal' || hud.atpAlarm === 'ebrake'
-                ? 'bg-red-950/95 border-red-400 text-red-100'
-                : hud.atpAlarm === 'wheel_slip'
-                  ? 'bg-amber-950/95 border-amber-400 text-amber-100'
-                  : 'bg-orange-950/95 border-orange-400 text-orange-100'
-            }`}
-          >
-            <TriangleAlert className="w-4 h-4 shrink-0" />
-            <span>
-              {hud.atpAlarm === 'red_signal'
-                ? `ATP: RED SIGNAL HOLD${hud.signalDistanceM !== null ? ` (${Math.round(hud.signalDistanceM)}m)` : ''} — STOP`
-                : hud.atpAlarm === 'wheel_slip'
-                  ? 'MONSOON WHEEL SLIP — TAP SAND (F)'
-                  : hud.atpAlarm === 'ebrake'
-                    ? 'ATP EMERGENCY BRAKE APPLIED'
-                    : `OVERSPEED WARNING (MAX ${hud.speedLimitKmh} KM/H)`}
-            </span>
-          </div>
-        )}
-
-        {hud.cabSwitchNotice && (
-          <div className="px-3 py-1.5 rounded-xl cockpit-panel text-cyan-100 text-[11px] font-mono-tab flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-            <span>{hud.cabSwitchNotice}</span>
-          </div>
-        )}
-
-        {hud.errorBanner && (
-          <div className="px-4 py-2 rounded-xl cockpit-panel-emerald text-emerald-100 text-xs font-semibold flex items-center gap-1.5">
-            {hud.isExpressMode && <FastForward className="w-3.5 h-3.5 text-amber-300 shrink-0" />}
-            <span>{hud.errorBanner}</span>
-          </div>
-        )}
-
-        {showStopGuide && (
-          <div
-            className={`w-72 sm:w-88 px-3.5 py-2 rounded-xl cockpit-panel ${
-              Math.abs(hud.distanceToNextM) <= 0.55
-                ? 'border-emerald-400'
-                : hud.distanceToNextM < -1.8
-                  ? 'border-red-400/85'
-                  : 'border-amber-400/60'
-            }`}
-          >
-            <div className="flex items-center justify-between text-[11px] font-mono-tab text-cyan-200 mb-1">
-              <span>
-                STOP TARGET · <span className="font-bengali text-amber-300">এখানে থামুন</span>
-              </span>
-              <span
-                className={
-                  Math.abs(hud.distanceToNextM) <= 0.55
-                    ? 'text-emerald-300 font-bold'
-                    : hud.distanceToNextM < -1.8
-                      ? 'text-red-300 font-bold'
-                      : 'text-white'
-                }
-              >
-                {Math.abs(hud.distanceToNextM) <= 0.55
-                  ? 'PERFECT ZONE!'
-                  : hud.distanceToNextM >= 0
-                    ? `${hud.distanceToNextM.toFixed(1)} m ahead`
-                    : `${Math.abs(hud.distanceToNextM).toFixed(1)} m past`}
-              </span>
-            </div>
-            <div className="relative h-3 rounded-full bg-[#041016] overflow-hidden border border-cyan-500/30">
-              <div
-                className={`absolute top-0 bottom-0 w-3 -ml-1.5 ${
-                  Math.abs(hud.distanceToNextM) <= 0.55 ? 'bg-emerald-400' : 'bg-amber-400'
-                }`}
-                style={{ left: `${(120 / 138) * 100}%` }}
-              />
-              <div
-                className="absolute top-0 bottom-0 w-2.5 -ml-1 bg-cyan-200 rounded-full"
-                style={{ left: `${markerPercent}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {hud.doorsOpen && hud.inStationZone && (
-          <div className="px-4 py-2 rounded-xl cockpit-panel-emerald flex items-center gap-3">
-            <CreditCard className="w-4 h-4 text-emerald-400 shrink-0" />
-            <div className="text-xs text-white font-semibold whitespace-nowrap">
-              {hud.boardingProgress >= 1 ? 'Boarding done — close doors' : 'AFC Gates: Rapid Pass / SJT tapping...'}
-            </div>
-            <div className="w-24 sm:w-28 h-2 bg-emerald-950 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-emerald-400 transition-transform origin-left"
-                style={{ transform: `scaleX(${hud.boardingProgress})` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {stopToast && (
-          <div className="px-5 py-2.5 rounded-xl cockpit-panel border-amber-400/60 text-center">
-            <div className="text-xs text-cyan-300 font-medium">
-              {stopToast.stationNameEn} · <span className="font-bengali">{stopToast.stationNameBn}</span>
-            </div>
-            <div className="flex items-center justify-center gap-3 mt-0.5">
-              <span
-                className={`font-display text-lg font-extrabold ${
-                  stopToast.grade === 'PERFECT'
-                    ? 'text-amber-300'
-                    : stopToast.grade === 'GOOD'
-                      ? 'text-emerald-300'
-                      : 'text-white'
-                }`}
-              >
-                {stopToast.grade} STOP (±{stopToast.errorM.toFixed(2)} m)
-              </span>
-              <span className="font-display text-base font-bold text-amber-300 tabular-nums">
-                +৳ {stopToast.bonusTaka}
-              </span>
-            </div>
-            {hud.lastCardTapEvent && hud.lastCardTapEvent.stationNameEn === stopToast.stationNameEn && (
-              <div className="flex items-center justify-center gap-2 text-[11px] font-mono-tab text-cyan-100/85 mt-1">
-                <span className="text-emerald-300">Rapid Pass: {hud.lastCardTapEvent.rapidPassCount}</span>
-                <span>·</span>
-                <span className="text-cyan-300">SJT: {hud.lastCardTapEvent.sjtCount}</span>
-                <span>·</span>
-                <span>Fare +৳{hud.lastCardTapEvent.fareRevenueTaka}</span>
-                <span>·</span>
-                <span className="text-amber-200">Shop/Ad +৳{hud.lastCardTapEvent.ancillaryTaka}</span>
+            {hud.doorsOpen && hud.inStationZone && (
+              <div className="pointer-events-none px-3.5 py-1.5 rounded-xl cockpit-panel-emerald flex items-center gap-2.5">
+                <CreditCard className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="text-[11px] text-white font-semibold whitespace-nowrap">
+                  {hud.boardingProgress >= 1 ? 'Boarding complete — close doors' : 'AFC Rapid Pass / SJT boarding...'}
+                </div>
+                <div className="w-20 h-2 bg-emerald-950 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-400 transition-transform origin-left"
+                    style={{ transform: `scaleX(${hud.boardingProgress})` }}
+                  />
+                </div>
               </div>
             )}
           </div>
-        )}
-      </div>
+
+          {showStopGuide && (
+            <div
+              className={`pointer-events-none ml-auto w-72 sm:w-84 px-3 py-1.5 rounded-xl cockpit-panel ${
+                Math.abs(hud.distanceToNextM) <= 0.55
+                  ? 'border-emerald-400'
+                  : hud.distanceToNextM < -1.8
+                    ? 'border-red-400/85'
+                    : 'border-amber-400/60'
+              }`}
+            >
+              <div className="flex items-center justify-between text-[10px] font-mono-tab text-cyan-200 mb-1">
+                <span>
+                  STOP MARKER · <span className="font-bengali text-amber-300">এখানে থামুন</span>
+                </span>
+                <span
+                  className={
+                    Math.abs(hud.distanceToNextM) <= 0.55
+                      ? 'text-emerald-300 font-bold'
+                      : hud.distanceToNextM < -1.8
+                        ? 'text-red-300 font-bold'
+                        : 'text-white'
+                  }
+                >
+                  {Math.abs(hud.distanceToNextM) <= 0.55
+                    ? 'PERFECT ZONE!'
+                    : hud.distanceToNextM >= 0
+                      ? `${hud.distanceToNextM.toFixed(1)}m · REC ${recNotchLabel}`
+                      : `${Math.abs(hud.distanceToNextM).toFixed(1)}m PAST`}
+                </span>
+              </div>
+              <div className="relative h-2.5 rounded-full bg-[#041016] overflow-hidden border border-cyan-500/30">
+                <div
+                  className={`absolute top-0 bottom-0 w-3 -ml-1.5 ${
+                    Math.abs(hud.distanceToNextM) <= 0.55 ? 'bg-emerald-400' : 'bg-amber-400'
+                  }`}
+                  style={{ left: `${(140 / 158) * 100}%` }}
+                />
+                <div
+                  className="absolute top-0 bottom-0 w-2.5 -ml-1 bg-cyan-200 rounded-full"
+                  style={{ left: `${markerPercent}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
 
       {/* BOTTOM ERGONOMIC FUTURISTIC COCKPIT DECK */}
       <div className="hud-controls-scaled flex items-end justify-between gap-2 max-w-full">
@@ -854,47 +942,69 @@ export function HudOverlay({
           </div>
         </div>
 
-        {/* Bottom-Right: Cyber Speedometer Gauge + Master Controller + SAND + E-BRAKE */}
+        {/* Bottom-Right: Cyber Speedometer + Brake Cylinder Bar + Stop Distance + Master Controller + SAND + E-BRAKE */}
         <div className="pointer-events-auto flex items-end gap-2">
-          {/* Speedometer + Circular Speed Limit */}
-          <div className="px-3.5 py-2 rounded-xl cockpit-panel flex items-center gap-3">
-            <div className="relative flex flex-col items-center">
-              <svg width="76" height="44" viewBox="0 0 84 48" className="overflow-visible">
-                <path
-                  d="M 8 44 A 34 34 0 0 1 76 44"
-                  fill="none"
-                  stroke="rgba(34, 211, 238, 0.16)"
-                  strokeWidth="6"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M 8 44 A 34 34 0 0 1 76 44"
-                  fill="none"
-                  stroke={hud.isOverspeeding ? '#ef4444' : '#22d3ee'}
-                  strokeWidth="6"
-                  strokeLinecap="round"
-                  strokeDasharray={speedArcDash}
-                  strokeDashoffset={speedArcDash * (1 - speedFrac)}
-                />
-              </svg>
-              <div className="-mt-7 text-center">
-                <div
-                  className={`font-display text-2xl sm:text-3xl font-extrabold leading-none tabular-nums ${
-                    hud.isOverspeeding ? 'text-red-400' : 'text-white'
-                  }`}
-                >
-                  {Math.round(hud.speedKmh)}
+          {/* Speedometer + Brake Bar + Circular Speed Limit */}
+          <div
+            data-accent={hud.hudAccent}
+            className="px-3 py-2 rounded-xl cockpit-panel flex flex-col gap-1.5"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="relative flex flex-col items-center">
+                <svg width="74" height="42" viewBox="0 0 84 48" className="overflow-visible">
+                  <path
+                    d="M 8 44 A 34 34 0 0 1 76 44"
+                    fill="none"
+                    stroke="rgba(34, 211, 238, 0.16)"
+                    strokeWidth="6"
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d="M 8 44 A 34 34 0 0 1 76 44"
+                    fill="none"
+                    stroke={hud.isOverspeeding ? '#ef4444' : '#22d3ee'}
+                    strokeWidth="6"
+                    strokeLinecap="round"
+                    strokeDasharray={speedArcDash}
+                    strokeDashoffset={speedArcDash * (1 - speedFrac)}
+                  />
+                </svg>
+                <div className="-mt-7 text-center">
+                  <div
+                    className={`font-display text-2xl sm:text-3xl font-extrabold leading-none tabular-nums ${
+                      hud.isOverspeeding ? 'text-red-400' : 'text-white'
+                    }`}
+                  >
+                    {Math.round(hud.speedKmh)}
+                  </div>
+                  <div className="text-[9px] font-mono-tab text-cyan-300 tracking-wider mt-0.5">
+                    KM/H {hud.atoEnabled ? '· ATO' : hud.isOverspeeding ? '· MAX!' : ''}
+                  </div>
                 </div>
-                <div className="text-[9px] font-mono-tab text-cyan-300 tracking-wider mt-0.5">
-                  KM/H {hud.atoEnabled ? '· ATO' : hud.isOverspeeding ? '· MAX!' : ''}
-                </div>
+              </div>
+
+              <div className="w-11 h-11 rounded-full bg-white border-4 border-red-600 flex items-center justify-center shrink-0">
+                <span className="font-display text-sm font-extrabold text-slate-900 tabular-nums">
+                  {hud.speedLimitKmh}
+                </span>
               </div>
             </div>
 
-            <div className="w-12 h-12 rounded-full bg-white border-4 border-red-600 flex items-center justify-center shrink-0">
-              <span className="font-display text-sm font-extrabold text-slate-900 tabular-nums">
-                {hud.speedLimitKmh}
+            {/* Real Brake Cylinder Pressure & Stop Distance Bar */}
+            <div className="flex items-center justify-between gap-2 text-[9px] font-mono-tab text-cyan-200/90 border-t border-cyan-500/20 pt-1">
+              <span className="flex items-center gap-1">
+                <Gauge className="w-3 h-3 text-amber-300" />
+                <span>BRK {hud.brakeCylinderBar.toFixed(1)} bar</span>
               </span>
+              <span className="text-emerald-300">STOP {hud.stoppingDistanceM}m</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#030d13] overflow-hidden border border-cyan-500/25">
+              <div
+                className={`h-full transition-[width] duration-150 ${
+                  hud.eBrakeActive ? 'bg-red-500' : 'bg-amber-400'
+                }`}
+                style={{ width: `${Math.min(100, (hud.brakeCylinderBar / 5) * 100)}%` }}
+              />
             </div>
           </div>
 
@@ -1099,6 +1209,7 @@ export function HudOverlay({
             E-BRAKE
           </button>
         </div>
+      </div>
       </div>
 
       {/* IN-GAME PRO SETTINGS MODAL */}

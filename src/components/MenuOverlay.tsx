@@ -17,13 +17,14 @@ import {
   VolumeX,
   Wrench,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   DAILY_CHALLENGES,
   FARE_POLICY_META,
   FLEET_TRAIN_PRICES,
   getFleetPassivePerMin,
   getRankInfo,
+  HORN_STYLES,
   LIVERIES,
   MAX_FLEET_SIZE,
   MISSIONS,
@@ -34,6 +35,7 @@ import {
 } from '../game/mrtData';
 import type {
   FarePolicy,
+  HornStyleId,
   LiveryId,
   MenuTab,
   MissionDef,
@@ -57,6 +59,9 @@ interface MenuOverlayProps {
   onInvalidateCustomAudio: (clipKey?: string) => void;
   onBuyUpgrade: (key: 'braking' | 'acceleration' | 'headlights') => void;
   onSelectOrBuyLivery: (id: LiveryId) => void;
+  onSelectOrBuyHorn: (id: HornStyleId) => void;
+  onPreviewHorn: (id: HornStyleId) => void;
+  onSetShowcase: (active: boolean, previewTrainId?: LiveryId) => void;
   onBuyFleetTrain: () => void;
   onUpgradeTycoon: (key: 'afcGateLevel' | 'escalatorLevel' | 'retailShopLevel' | 'adScreenLevel') => void;
   onSetFarePolicy: (policy: FarePolicy) => void;
@@ -85,6 +90,9 @@ export function MenuOverlay({
   onInvalidateCustomAudio,
   onBuyUpgrade,
   onSelectOrBuyLivery,
+  onSelectOrBuyHorn,
+  onPreviewHorn,
+  onSetShowcase,
   onBuyFleetTrain,
   onUpgradeTycoon,
   onSetFarePolicy,
@@ -94,11 +102,19 @@ export function MenuOverlay({
   onResetSave,
 }: MenuOverlayProps) {
   const [tab, setTab] = useState<MenuTab>('home');
+  const [previewTrainId, setPreviewTrainId] = useState<LiveryId>(save.equippedLivery);
   const [freeStartIdx, setFreeStartIdx] = useState(0);
   const [freeWeather, setFreeWeather] = useState<WeatherPreset>(activeWeather);
   const [freePattern, setFreePattern] = useState<ServicePattern>('local');
   const rank = getRankInfo(save.xp);
   const nextMission = MISSIONS.find((m) => !save.completedMissions.includes(m.id)) ?? MISSIONS[0];
+
+  useEffect(() => {
+    onSetShowcase(tab === 'garage', previewTrainId);
+    return () => {
+      onSetShowcase(false);
+    };
+  }, [tab, previewTrainId, onSetShowcase]);
 
   const navItems: Array<{ id: MenuTab; label: string; icon: typeof Play }> = [
     { id: 'home', label: 'Dashboard', icon: Compass },
@@ -106,7 +122,7 @@ export function MenuOverlay({
     { id: 'freedrive', label: 'Free Drive', icon: Gauge },
     { id: 'tycoon', label: 'Tycoon HQ', icon: Building2 },
     { id: 'challenges', label: 'Challenges', icon: Award },
-    { id: 'garage', label: 'Garage', icon: Wrench },
+    { id: 'garage', label: 'Train Store', icon: Wrench },
     { id: 'settings', label: 'Settings', icon: SettingsIcon },
   ];
 
@@ -117,10 +133,18 @@ export function MenuOverlay({
     return save.onTimeStopsCount;
   };
 
+  const isStoreMode = tab === 'garage';
+
   return (
-    <div className="fixed inset-0 z-20 flex flex-col justify-between safe-pad bg-gradient-to-r from-[#04100D]/88 via-[#04100D]/55 to-[#04100D]/28">
+    <div
+      className={`fixed inset-0 z-20 flex flex-col justify-between safe-pad ${
+        isStoreMode
+          ? 'pointer-events-none bg-gradient-to-t from-[#04100D]/90 via-[#04100D]/20 to-[#04100D]/70'
+          : 'bg-gradient-to-r from-[#04100D]/88 via-[#04100D]/55 to-[#04100D]/28'
+      }`}
+    >
       {/* Top Bar: Brand Emblem · Rank/Wallet · Quick Weather & Mute */}
-      <div className="flex items-center justify-between gap-4 border-b border-emerald-500/20 pb-3">
+      <div className="pointer-events-auto flex items-center justify-between gap-4 border-b border-emerald-500/20 pb-3">
         <div className="flex items-center gap-3 min-w-0">
           {/* Bespoke Inline SVG MRT Line-6 Emblem */}
           <svg
@@ -184,7 +208,7 @@ export function MenuOverlay({
       {/* Main Content Area: Left Menu Rail + Active Workspace */}
       <div className="flex-1 flex flex-col lg:flex-row gap-4 py-3 min-h-0 overflow-hidden">
         {/* Navigation Rail */}
-        <nav className="flex lg:flex-col gap-1.5 overflow-x-auto lg:overflow-visible lg:w-48 shrink-0 pb-1 lg:pb-0">
+        <nav className="pointer-events-auto flex lg:flex-col gap-1.5 overflow-x-auto lg:overflow-visible lg:w-48 shrink-0 pb-1 lg:pb-0">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -235,7 +259,11 @@ export function MenuOverlay({
         </nav>
 
         {/* Active Panel */}
-        <div className="flex-1 min-w-0 min-h-0 overflow-y-auto metro-scroll pr-1">
+        <div
+          className={`flex-1 min-w-0 min-h-0 ${
+            isStoreMode ? 'flex flex-col justify-between gap-2 pointer-events-none' : 'overflow-y-auto metro-scroll pr-1 pointer-events-auto'
+          }`}
+        >
           {tab === 'home' && (
             <div className="flex flex-col justify-between h-full gap-4 max-w-3xl">
               {/* Hero Quick Drive Card */}
@@ -764,118 +792,228 @@ export function MenuOverlay({
           )}
 
           {tab === 'garage' && (
-            <div className="space-y-4 max-w-4xl">
-              {/* Upgrades */}
-              <div className="p-4 rounded-xl bg-[#061813]/88 border border-emerald-500/25">
-                <h3 className="font-display text-base font-bold text-white mb-3">
-                  Train Performance Upgrades
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  {(
-                    [
-                      { key: 'braking', title: 'Braking Power', desc: 'Stronger pneumatic & regenerative deceleration' },
-                      { key: 'acceleration', title: 'Motor Acceleration', desc: 'Higher VVVF inverter traction torque' },
-                      { key: 'headlights', title: 'Headlight Intensity', desc: 'Longer night & monsoon beam reach' },
-                    ] as const
-                  ).map((u) => {
-                    const lvl = save.upgrades[u.key];
-                    const isMax = lvl >= 5;
-                    const cost = isMax ? 0 : UPGRADE_PRICES[lvl];
-                    const affordable = !isMax && save.walletTaka >= cost;
-                    return (
-                      <div
-                        key={u.key}
-                        className="p-3.5 rounded-lg bg-[#09201a]/90 border border-emerald-500/20 flex flex-col justify-between gap-3"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between text-sm font-semibold text-white">
-                            <span>{u.title}</span>
-                            <span className="font-mono-tab text-emerald-300">Lv.{lvl}/5</span>
-                          </div>
-                          <p className="text-[11px] text-emerald-100/70 mt-1">{u.desc}</p>
-                          <div className="flex gap-1 mt-2.5">
-                            {[1, 2, 3, 4, 5].map((pip) => (
-                              <div
-                                key={pip}
-                                className={`h-1.5 flex-1 rounded-full ${
-                                  pip <= lvl ? 'bg-emerald-400' : 'bg-emerald-950'
-                                }`}
-                              />
-                            ))}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={!affordable}
-                          onClick={() => onBuyUpgrade(u.key)}
-                          className={`w-full py-2 rounded-lg text-xs font-bold tabular-nums transition-colors ${
-                            isMax
-                              ? 'bg-emerald-900/40 text-emerald-300/70 cursor-default'
-                              : affordable
-                                ? 'bg-[#00A651] hover:bg-emerald-500 text-white cursor-pointer'
-                                : 'bg-[#0c261f] text-emerald-200/40 cursor-not-allowed'
-                          }`}
-                        >
-                          {isMax ? 'Max Level' : `Upgrade · ৳ ${cost.toLocaleString()}`}
-                        </button>
-                      </div>
-                    );
-                  })}
+            <>
+              {/* Open Interactive 360° Turntable Showcase Window (pointer-events pass straight to Three.js canvas!) */}
+              <div className="flex-1 min-h-[150px] sm:min-h-[210px] flex items-start justify-between p-2 pointer-events-none">
+                <div className="px-3 py-1.5 rounded-xl bg-[#04100D]/85 border border-emerald-400/35 text-xs text-emerald-100">
+                  <div className="font-display font-bold text-white flex items-center gap-2">
+                    <TrainFront className="w-4 h-4 text-emerald-400" />
+                    <span>{LIVERIES.find((l) => l.id === previewTrainId)?.name}</span>
+                  </div>
+                  <div className="text-[11px] text-emerald-300/85 font-mono-tab">
+                    Drag 360° to inspect train · Pinch / Scroll to Zoom
+                  </div>
                 </div>
               </div>
 
-              {/* Liveries */}
-              <div className="p-4 rounded-xl bg-[#061813]/88 border border-emerald-500/25">
-                <h3 className="font-display text-base font-bold text-white mb-3">
-                  Train Liveries (Live 3D Preview)
-                </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  {LIVERIES.map((liv) => {
-                    const owned = save.ownedLiveries.includes(liv.id);
-                    const equipped = save.equippedLivery === liv.id;
-                    const canBuy = !owned && save.walletTaka >= liv.price;
-                    return (
-                      <div
-                        key={liv.id}
-                        className={`p-3 rounded-lg border flex flex-col justify-between gap-2.5 ${
-                          equipped
-                            ? 'bg-emerald-900/35 border-emerald-400'
-                            : 'bg-[#09201a]/90 border-emerald-500/20'
-                        }`}
-                      >
-                        <div>
-                          <div className="h-8 rounded flex overflow-hidden border border-white/15 mb-2">
-                            <div className="flex-1" style={{ backgroundColor: liv.bodyHex }} />
-                            <div className="w-8" style={{ backgroundColor: liv.primaryStripeHex }} />
-                            <div className="w-4" style={{ backgroundColor: liv.accentStripeHex }} />
-                          </div>
-                          <div className="text-xs font-bold text-white">{liv.name}</div>
-                          <div className="text-[11px] text-emerald-100/70 mt-0.5 leading-snug">
-                            {liv.subtitle}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={!owned && !canBuy}
-                          onClick={() => onSelectOrBuyLivery(liv.id)}
-                          className={`w-full py-1.5 rounded text-xs font-bold tabular-nums transition-colors ${
-                            equipped
-                              ? 'bg-emerald-500/25 text-emerald-200 cursor-default'
-                              : owned
-                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
-                                : canBuy
-                                  ? 'bg-amber-400 hover:bg-amber-300 text-[#05110E] cursor-pointer'
-                                  : 'bg-[#0c261f] text-emerald-200/40 cursor-not-allowed'
+              {/* Scrollable Store Drawer */}
+              <div className="pointer-events-auto max-h-[52vh] overflow-y-auto metro-scroll space-y-3 pr-1">
+                {/* 4 Trainsets Fleet Store */}
+                <div className="p-3.5 rounded-xl bg-[#061813]/92 border border-emerald-500/30">
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <h3 className="font-display text-sm sm:text-base font-bold text-white">
+                      MRT Fleet Store (Tap to Inspect 360°)
+                    </h3>
+                    <span className="text-[11px] font-mono-tab text-emerald-300">
+                      {save.ownedLiveries.length} / {LIVERIES.length} Unlocked
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {LIVERIES.map((liv) => {
+                      const owned = save.ownedLiveries.includes(liv.id);
+                      const equipped = save.equippedLivery === liv.id;
+                      const previewing = previewTrainId === liv.id;
+                      const canBuy = !owned && save.walletTaka >= liv.price;
+                      return (
+                        <div
+                          key={liv.id}
+                          onClick={() => setPreviewTrainId(liv.id)}
+                          className={`p-3 rounded-xl border flex flex-col justify-between gap-2 cursor-pointer transition-colors ${
+                            previewing
+                              ? 'bg-emerald-900/45 border-amber-300'
+                              : equipped
+                                ? 'bg-emerald-900/30 border-emerald-400'
+                                : 'bg-[#09201a]/90 border-emerald-500/20 hover:border-emerald-400/60'
                           }`}
                         >
-                          {equipped ? 'Equipped' : owned ? 'Equip' : `Buy · ৳ ${liv.price.toLocaleString()}`}
-                        </button>
-                      </div>
-                    );
-                  })}
+                          <div>
+                            <div className="h-6 rounded flex overflow-hidden border border-white/15 mb-2">
+                              <div className="flex-1" style={{ backgroundColor: liv.bodyHex }} />
+                              <div className="w-6" style={{ backgroundColor: liv.primaryStripeHex }} />
+                              <div className="w-3" style={{ backgroundColor: liv.accentStripeHex }} />
+                              <div className="w-2" style={{ backgroundColor: liv.ledStripHex }} />
+                            </div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-bold text-white truncate">{liv.name}</span>
+                              <span className="text-[9px] font-mono-tab px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 shrink-0">
+                                {liv.badge}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-emerald-100/70 mt-0.5 leading-snug">
+                              {liv.subtitle}
+                            </div>
+
+                            {/* Train Performance Stat Bars */}
+                            <div className="mt-2 space-y-1 text-[10px] font-mono-tab">
+                              <div className="flex items-center justify-between text-cyan-200">
+                                <span>TOP SPEED</span>
+                                <span className="font-bold text-white">{liv.topSpeedKmh} km/h</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="w-9 text-emerald-300/80">BRAKE</span>
+                                <div className="flex-1 h-1.5 rounded-full bg-emerald-950 overflow-hidden">
+                                  <div className="h-full bg-amber-400" style={{ width: `${liv.brakeRating}%` }} />
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="w-9 text-emerald-300/80">ACCEL</span>
+                                <div className="flex-1 h-1.5 rounded-full bg-emerald-950 overflow-hidden">
+                                  <div className="h-full bg-cyan-400" style={{ width: `${liv.accelRating}%` }} />
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={!owned && !canBuy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPreviewTrainId(liv.id);
+                              onSelectOrBuyLivery(liv.id);
+                            }}
+                            className={`w-full min-h-[36px] rounded-lg text-xs font-bold tabular-nums transition-colors ${
+                              equipped
+                                ? 'bg-emerald-500/25 text-emerald-200 cursor-default'
+                                : owned
+                                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
+                                  : canBuy
+                                    ? 'bg-amber-400 hover:bg-amber-300 text-[#05110E] cursor-pointer'
+                                    : 'bg-[#0c261f] text-emerald-200/40 cursor-not-allowed'
+                            }`}
+                          >
+                            {equipped ? 'Equipped' : owned ? 'Equip' : `Buy · ৳ ${liv.price.toLocaleString()}`}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Custom Horns Store with Live Audio Test */}
+                <div className="p-3.5 rounded-xl bg-[#061813]/92 border border-emerald-500/30">
+                  <h3 className="font-display text-sm sm:text-base font-bold text-white mb-2.5">
+                    Custom Train Horns (Test Audio Live)
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {HORN_STYLES.map((h) => {
+                      const owned = save.ownedHorns.includes(h.id);
+                      const equipped = save.equippedHorn === h.id;
+                      const canBuy = !owned && save.walletTaka >= h.price;
+                      return (
+                        <div
+                          key={h.id}
+                          className={`p-3 rounded-xl border flex flex-col justify-between gap-2 ${
+                            equipped
+                              ? 'bg-emerald-900/35 border-emerald-400'
+                              : 'bg-[#09201a]/90 border-emerald-500/20'
+                          }`}
+                        >
+                          <div>
+                            <div className="text-xs font-bold text-white">{h.name}</div>
+                            <div className="text-[10px] text-emerald-100/70 mt-0.5">{h.subtitle}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onPreviewHorn(h.id)}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#08262e] hover:bg-cyan-900/70 border border-cyan-400/40 text-cyan-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Volume2 className="w-3.5 h-3.5" /> Test
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!owned && !canBuy}
+                              onClick={() => onSelectOrBuyHorn(h.id)}
+                              className={`flex-1 min-h-[34px] rounded-lg text-[11px] font-bold tabular-nums transition-colors ${
+                                equipped
+                                  ? 'bg-emerald-500/25 text-emerald-200 cursor-default'
+                                  : owned
+                                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
+                                    : canBuy
+                                      ? 'bg-amber-400 hover:bg-amber-300 text-[#05110E] cursor-pointer'
+                                      : 'bg-[#0c261f] text-emerald-200/40 cursor-not-allowed'
+                              }`}
+                            >
+                              {equipped ? 'Active' : owned ? 'Equip' : `৳ ${h.price.toLocaleString()}`}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Performance Upgrades */}
+                <div className="p-3.5 rounded-xl bg-[#061813]/92 border border-emerald-500/30">
+                  <h3 className="font-display text-sm sm:text-base font-bold text-white mb-2.5">
+                    Train Performance Upgrades
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    {(
+                      [
+                        { key: 'braking', title: 'Electro-Pneumatic Brakes', desc: 'Harder service & E-Brake clamping force' },
+                        { key: 'acceleration', title: 'VVVF Traction Inverter', desc: 'Faster launch torque and acceleration' },
+                        { key: 'headlights', title: 'LED Headlight Optics', desc: 'Extended night & monsoon visibility' },
+                      ] as const
+                    ).map((u) => {
+                      const lvl = save.upgrades[u.key];
+                      const isMax = lvl >= 5;
+                      const cost = isMax ? 0 : UPGRADE_PRICES[lvl];
+                      const affordable = !isMax && save.walletTaka >= cost;
+                      return (
+                        <div
+                          key={u.key}
+                          className="p-3 rounded-lg bg-[#09201a]/90 border border-emerald-500/20 flex flex-col justify-between gap-2.5"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between text-xs font-semibold text-white">
+                              <span>{u.title}</span>
+                              <span className="font-mono-tab text-emerald-300">Lv.{lvl}/5</span>
+                            </div>
+                            <p className="text-[10px] text-emerald-100/70 mt-0.5">{u.desc}</p>
+                            <div className="flex gap-1 mt-2">
+                              {[1, 2, 3, 4, 5].map((pip) => (
+                                <div
+                                  key={pip}
+                                  className={`h-1.5 flex-1 rounded-full ${
+                                    pip <= lvl ? 'bg-emerald-400' : 'bg-emerald-950'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!affordable}
+                            onClick={() => onBuyUpgrade(u.key)}
+                            className={`w-full min-h-[36px] rounded-lg text-xs font-bold tabular-nums transition-colors ${
+                              isMax
+                                ? 'bg-emerald-900/40 text-emerald-300/70 cursor-default'
+                                : affordable
+                                  ? 'bg-[#00A651] hover:bg-emerald-500 text-white cursor-pointer'
+                                  : 'bg-[#0c261f] text-emerald-200/40 cursor-not-allowed'
+                            }`}
+                          >
+                            {isMax ? 'Max Level' : `Upgrade · ৳ ${cost.toLocaleString()}`}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
-            </div>
+            </>
           )}
 
           {tab === 'settings' && (
@@ -893,7 +1031,7 @@ export function MenuOverlay({
       </div>
 
       {/* Bottom Interactive 16-Station MRT Line-6 Progress Line */}
-      <div className="pt-2.5 border-t border-emerald-500/20">
+      <div className="pointer-events-auto pt-2.5 border-t border-emerald-500/20">
         <div className="flex items-center justify-between text-[11px] text-emerald-200/80 mb-1.5">
           <span className="font-medium">
             Interactive MRT Line-6 Route (20.1 km · Click station to start Free Drive)

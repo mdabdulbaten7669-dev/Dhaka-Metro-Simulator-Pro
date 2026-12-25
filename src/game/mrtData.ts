@@ -1,7 +1,10 @@
 import type {
   DailyChallengeDef,
   FarePolicy,
+  HornDef,
+  HornStyleId,
   LiveryDef,
+  LiveryId,
   MissionDef,
   PlayerSave,
   StationDef,
@@ -356,55 +359,126 @@ export function getExpressStoppingStations(startIdx: number, endIdx: number): nu
 export const LIVERIES: LiveryDef[] = [
   {
     id: 'mrt_classic',
-    name: 'MRT Line-6 Classic',
-    subtitle: 'Authentic stainless steel with emerald green & vermilion red stripes',
+    name: 'MRT-06 Dhaka Standard',
+    badge: 'STANDARD FLEET',
+    subtitle: 'Kawasaki-Mitsubishi stainless steel with Dhaka emerald & vermilion stripes',
     price: 0,
     bodyHex: '#D6DEE0',
     primaryStripeHex: '#008C45',
     accentStripeHex: '#D62828',
     roofHex: '#5B676B',
     cabFrameHex: '#0F2B24',
-    metalness: 0.72,
-    roughness: 0.28,
+    ledStripHex: '#10B981',
+    hudAccent: 'emerald',
+    noseStyle: 'standard',
+    topSpeedKmh: 90,
+    accelRating: 74,
+    brakeRating: 80,
+    comfortRating: 82,
+    metalness: 0.74,
+    roughness: 0.26,
   },
   {
-    id: 'bijoy_heritage',
-    name: 'Bijoy 52 Heritage',
-    subtitle: 'Deep bottle green body with crimson band and brushed gold trim',
-    price: 3500,
-    bodyHex: '#0D4731',
-    primaryStripeHex: '#C81E24',
-    accentStripeHex: '#E0B44C',
-    roofHex: '#2C3D36',
-    cabFrameHex: '#091F17',
-    metalness: 0.55,
-    roughness: 0.32,
-  },
-  {
-    id: 'night_express',
-    name: 'Night Express',
-    subtitle: 'Matte obsidian graphite with illuminated emerald accent strip',
-    price: 6000,
-    bodyHex: '#1C2426',
-    primaryStripeHex: '#10B981',
-    accentStripeHex: '#E53935',
-    roofHex: '#121819',
-    cabFrameHex: '#0A0F10',
-    metalness: 0.65,
-    roughness: 0.34,
-  },
-  {
-    id: 'monsoon_silver',
-    name: 'Monsoon Silver',
-    subtitle: 'High-polish pearl silver engineered for rain visibility',
-    price: 8500,
-    bodyHex: '#EEF3F4',
-    primaryStripeHex: '#0E7C7B',
-    accentStripeHex: '#DC2626',
-    roofHex: '#7A8B8E',
-    cabFrameHex: '#102426',
-    metalness: 0.85,
+    id: 'padma_bullet',
+    name: 'Padma Bullet Express',
+    badge: 'HIGH-SPEED',
+    subtitle: 'Aerodynamic sapphire-silver express nose engineered for 110 km/h & hard braking',
+    price: 4800,
+    bodyHex: '#E6EFF6',
+    primaryStripeHex: '#0284C7',
+    accentStripeHex: '#EF4444',
+    roofHex: '#33485E',
+    cabFrameHex: '#0B253A',
+    ledStripHex: '#38BDF8',
+    hudAccent: 'cyan',
+    noseStyle: 'bullet',
+    topSpeedKmh: 110,
+    accelRating: 86,
+    brakeRating: 90,
+    comfortRating: 88,
+    metalness: 0.82,
     roughness: 0.18,
+  },
+  {
+    id: 'sonar_bangla',
+    name: 'Sonar Bangla VIP Edition',
+    badge: 'EXECUTIVE VIP',
+    subtitle: 'Luxury brushed champagne gold shell with crimson band & 98% suspension comfort',
+    price: 7500,
+    bodyHex: '#E2C374',
+    primaryStripeHex: '#046C4E',
+    accentStripeHex: '#B91C1C',
+    roofHex: '#433822',
+    cabFrameHex: '#1E1A11',
+    ledStripHex: '#FBBF24',
+    hudAccent: 'gold',
+    noseStyle: 'executive',
+    topSpeedKmh: 105,
+    accelRating: 82,
+    brakeRating: 87,
+    comfortRating: 98,
+    metalness: 0.86,
+    roughness: 0.2,
+  },
+  {
+    id: 'cyber_maglev',
+    name: 'Dhaka Cyber-Maglev 2030',
+    badge: 'MAGLEV 2030',
+    subtitle: 'Obsidian titanium monocoque, glowing neon LED strips & instant hyper-braking',
+    price: 12000,
+    bodyHex: '#18212E',
+    primaryStripeHex: '#06B6D4',
+    accentStripeHex: '#A855F7',
+    roofHex: '#0D131C',
+    cabFrameHex: '#090D16',
+    ledStripHex: '#A855F7',
+    hudAccent: 'violet',
+    noseStyle: 'cyber',
+    topSpeedKmh: 130,
+    accelRating: 97,
+    brakeRating: 98,
+    comfortRating: 95,
+    metalness: 0.78,
+    roughness: 0.22,
+  },
+];
+
+export const HORN_STYLES: HornDef[] = [
+  {
+    id: 'standard',
+    name: 'DMTCL Standard Twin-Tone',
+    subtitle: 'Authentic Kawasaki Line-6 air horn (Eb4 + G4)',
+    price: 0,
+    freq1: 311.13,
+    freq2: 392.0,
+    waveform: 'sawtooth',
+  },
+  {
+    id: 'express_air',
+    name: 'Padma Express Air Chime',
+    subtitle: 'Crisp high-speed bullet three-harmonic chord (F4 + A4)',
+    price: 1400,
+    freq1: 349.23,
+    freq2: 440.0,
+    waveform: 'sawtooth',
+  },
+  {
+    id: 'sonar_brass',
+    name: 'Sonar VIP Brass Chord',
+    subtitle: 'Deep authoritative executive locomotive horn (C4 + E4)',
+    price: 2400,
+    freq1: 261.63,
+    freq2: 329.63,
+    waveform: 'triangle',
+  },
+  {
+    id: 'cyber_synth',
+    name: 'Cyber-Maglev Harmonic',
+    subtitle: 'Futuristic dual-synth turbine alert (G4 + D5)',
+    price: 3600,
+    freq1: 392.0,
+    freq2: 587.33,
+    waveform: 'triangle',
   },
 ];
 
@@ -585,6 +659,8 @@ export const DEFAULT_SAVE: PlayerSave = {
   completedMissions: [],
   ownedLiveries: ['mrt_classic'],
   equippedLivery: 'mrt_classic',
+  ownedHorns: ['standard'],
+  equippedHorn: 'standard',
   upgrades: {
     braking: 1,
     acceleration: 1,
@@ -645,9 +721,29 @@ export function loadPlayerSave(): PlayerSave {
     } else if (!mergedTycoon.lastDispatchTickMs) {
       mergedTycoon.lastDispatchTickMs = now;
     }
+    const mapLegacyLivery = (rawId: string): LiveryId => {
+      if (rawId === 'bijoy_heritage') return 'sonar_bangla';
+      if (rawId === 'night_express') return 'cyber_maglev';
+      if (rawId === 'monsoon_silver') return 'padma_bullet';
+      return LIVERIES.some((l) => l.id === rawId) ? (rawId as LiveryId) : 'mrt_classic';
+    };
+    const migratedOwned = Array.from(
+      new Set(['mrt_classic' as LiveryId, ...(parsed.ownedLiveries ?? []).map((id) => mapLegacyLivery(String(id)))])
+    );
+    const migratedEquipped = mapLegacyLivery(String(parsed.equippedLivery ?? 'mrt_classic'));
+    const migratedHorns = Array.from(
+      new Set(['standard' as HornStyleId, ...(parsed.ownedHorns ?? [])])
+    );
+
     return {
       ...DEFAULT_SAVE,
       ...parsed,
+      ownedLiveries: migratedOwned,
+      equippedLivery: migratedOwned.includes(migratedEquipped) ? migratedEquipped : 'mrt_classic',
+      ownedHorns: migratedHorns,
+      equippedHorn: HORN_STYLES.some((h) => h.id === parsed.equippedHorn)
+        ? (parsed.equippedHorn as HornStyleId)
+        : 'standard',
       upgrades: {
         ...DEFAULT_SAVE.upgrades,
         ...(parsed.upgrades ?? {}),
@@ -697,26 +793,26 @@ export function getTrackYaw(z: number): number {
   return Math.atan(getTrackSlopeDXDZ(z));
 }
 
-export function getSpeedLimitAtZ(z: number): number {
+export function getSpeedLimitAtZ(z: number, maxTrainSpeed = 90): number {
   // Uttara Diabari Depot Yard & Turnout strictly capped at 25 km/h
   if (z < -25) {
     return 25;
   }
-  // Base line speed limit is 90 km/h, easing down near stations & tight curves
-  let limit = 90;
+  // Open viaduct speed limit scales with train rating (90 / 105 / 110 / 130 km/h), easing down near stations & tight curves
+  let limit = Math.max(90, maxTrainSpeed);
   for (const st of STATIONS) {
     const d = Math.abs(z - st.distanceM);
     if (d < 130) {
       limit = Math.min(limit, st.speedLimitKmh);
-    } else if (d < 340) {
-      const t = (d - 130) / 210;
-      const eased = st.speedLimitKmh + (90 - st.speedLimitKmh) * t;
+    } else if (d < 360) {
+      const t = (d - 130) / 230;
+      const eased = st.speedLimitKmh + (limit - st.speedLimitKmh) * t;
       limit = Math.min(limit, Math.round(eased / 5) * 5);
     }
   }
   const curveSeverity = Math.abs(getTrackSlopeDXDZ(z));
   if (curveSeverity > 0.032) {
-    limit = Math.min(limit, 75);
+    limit = Math.min(limit, Math.min(95, Math.max(75, Math.round(maxTrainSpeed * 0.78))));
   }
   if (z > TOTAL_LINE_LENGTH_M - 300 || z < 200) {
     limit = Math.min(limit, 55);
@@ -725,5 +821,17 @@ export function getSpeedLimitAtZ(z: number): number {
 }
 
 export function getLiveryById(id: string): LiveryDef {
-  return LIVERIES.find((l) => l.id === id) ?? LIVERIES[0];
+  const mapped =
+    id === 'bijoy_heritage'
+      ? 'sonar_bangla'
+      : id === 'night_express'
+        ? 'cyber_maglev'
+        : id === 'monsoon_silver'
+          ? 'padma_bullet'
+          : id;
+  return LIVERIES.find((l) => l.id === mapped) ?? LIVERIES[0];
+}
+
+export function getHornById(id: string): HornDef {
+  return HORN_STYLES.find((h) => h.id === id) ?? HORN_STYLES[0];
 }

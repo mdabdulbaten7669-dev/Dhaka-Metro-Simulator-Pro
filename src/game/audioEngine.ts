@@ -1,7 +1,8 @@
 import { Capacitor } from '@capacitor/core';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { getCustomAudioClip } from './customAudioStore';
-import type { AnnouncementItem, AnnouncementLang, PaVoiceStyle, StationDef } from './types';
+import { getHornById } from './mrtData';
+import type { AnnouncementItem, AnnouncementLang, HornStyleId, PaVoiceStyle, StationDef } from './types';
 
 /**
  * Smooth CWR (Continuous Welded Rail) Web Audio + Native Android / Web Bilingual Female PA Engine.
@@ -44,10 +45,13 @@ export class MetroAudioEngine {
   private rainGain: GainNode | null = null;
   private rainFilter: BiquadFilterNode | null = null;
 
-  // Horn nodes
+  // Horn nodes & custom horn style
   private hornOsc1: OscillatorNode | null = null;
   private hornOsc2: OscillatorNode | null = null;
   private hornGain: GainNode | null = null;
+  private hornFilter: BiquadFilterNode | null = null;
+  private hornStyle: HornStyleId = 'standard';
+  private hornPreviewTimer: number | null = null;
 
   private noiseBuffer: AudioBuffer | null = null;
   private initialized = false;
@@ -197,14 +201,21 @@ export class MetroAudioEngine {
     }
   }
 
-  private pickNativeFemaleVoice(langPrefix: 'bn' | 'en'): { lang: string; voice?: number } | null {
+  private isMaleOrRoboticVoiceName(name: string): boolean {
+    return /(^|\b)(male|man|boy|guy|pradeep|bashkar|david|mark|george|rishi|hemant|madhur|daniel|arthur|brian|oliver|andrew|alex|fred|paul|james|richard|thomas|ryan|peter|steve|john|espeak|pico|mbrola|festival|kal_diphone|bn-bd-x-bad|bn-bd-x-bam|bn-in-x-bnd|bn-in-x-bnm|en-gb-x-gbb|en-gb-x-gbd|en-gb-x-rjs|en-in-x-end|en-in-x-ene|en-us-x-iol|en-us-x-iom|en-us-x-sfg-male)(\b|_|-|$)/.test(
+      name.toLowerCase()
+    );
+  }
+
+  private pickNativeFemaleVoice(langPrefix: 'bn' | 'en'): { lang: string; voice?: number; verifiedFemale: boolean } | null {
     const targetLang = langPrefix === 'bn' ? 'bn-BD' : 'en-GB';
     if (!this.nativeVoices.length) {
-      return { lang: targetLang };
+      return { lang: targetLang, verifiedFemale: false };
     }
     const femaleHints = [
       'female',
       'woman',
+      'girl',
       'bn-bd-x-ban',
       'bn-in-x-bnf',
       'en-gb-x-gba',
@@ -222,36 +233,37 @@ export class MetroAudioEngine {
       'nabanita',
       'tanisha',
       'priya',
+      'tessa',
+      'libby',
+      'sonia',
     ];
     let best: { lang: string; name: string; index: number } | null = null;
     let bestScore = -100;
+    let bestHasFemaleHint = false;
     for (const v of this.nativeVoices) {
       if (langPrefix === 'bn' && !v.lang.startsWith('bn')) continue;
       if (langPrefix === 'en' && !v.lang.startsWith('en')) continue;
+      if (this.isMaleOrRoboticVoiceName(v.name)) continue; // Strictly reject male & robotic voices
+
       let score = 0;
-      if (femaleHints.some((h) => v.name.includes(h))) score += 28;
-      if (
-        /(male|man|pradeep|bashkar|david|george|rishi|hemant|madhur|daniel|arthur|brian|oliver|guy|andrew|espeak|pico|mbrola|bn-bd-x-bad|bn-bd-x-bam|bn-in-x-bnd|bn-in-x-bnm|en-gb-x-gbb|en-gb-x-gbd|en-gb-x-rjs|en-in-x-end|en-in-x-ene)/.test(
-          v.name
-        )
-      ) {
-        score -= 70;
-      }
-      if (v.name.includes('network') || v.name.includes('local')) score += 4;
-      if (langPrefix === 'bn' && v.lang === 'bn-bd') score += 16;
-      if (langPrefix === 'bn' && v.lang === 'bn-in') score += 9;
-      if (langPrefix === 'en' && v.lang === 'en-gb') score += 12;
-      if (langPrefix === 'en' && v.lang === 'en-in') score += 10;
-      if (langPrefix === 'en' && v.lang === 'en-us') score += 8;
+      const hasFemaleHint = femaleHints.some((h) => v.name.includes(h));
+      if (hasFemaleHint) score += 36;
+      if (v.name.includes('network') || v.name.includes('neural') || v.name.includes('local')) score += 6;
+      if (langPrefix === 'bn' && v.lang === 'bn-bd') score += 18;
+      if (langPrefix === 'bn' && v.lang === 'bn-in') score += 10;
+      if (langPrefix === 'en' && v.lang === 'en-gb') score += 14;
+      if (langPrefix === 'en' && v.lang === 'en-in') score += 12;
+      if (langPrefix === 'en' && v.lang === 'en-us') score += 9;
       if (score > bestScore) {
         bestScore = score;
         best = v;
+        bestHasFemaleHint = hasFemaleHint;
       }
     }
     if (!best) {
-      return langPrefix === 'bn' ? { lang: 'bn-BD' } : { lang: 'en-GB' };
+      return { lang: targetLang, verifiedFemale: false };
     }
-    return { lang: best.lang, voice: best.index };
+    return { lang: best.lang, voice: best.index, verifiedFemale: bestHasFemaleHint };
   }
 
   private initVoices(): void {
@@ -296,6 +308,9 @@ export class MetroAudioEngine {
       'heera',
       'kalpana',
       'neerja',
+      'ava',
+      'emma',
+      'olivia',
     ];
     let best: SpeechSynthesisVoice | null = null;
     let bestScore = -100;
@@ -304,20 +319,15 @@ export class MetroAudioEngine {
       const lang = v.lang.toLowerCase();
       if (langPrefix === 'bn' && !lang.startsWith('bn')) continue;
       if (langPrefix === 'en' && !lang.startsWith('en')) continue;
+      if (this.isMaleOrRoboticVoiceName(name)) continue; // Hard reject male & robotic voices
+
       let score = 0;
-      if (femaleHints.some((h) => name.includes(h))) score += 28;
-      if (
-        /(male|david|mark|george|rishi|pradeep|bashkar|man|hemant|madhur|daniel|arthur|brian|oliver|guy|andrew|espeak|pico|mbrola)/.test(
-          name
-        )
-      ) {
-        score -= 70;
-      }
+      if (femaleHints.some((h) => name.includes(h))) score += 36;
       if (name.includes('natural') || name.includes('neural') || name.includes('google') || name.includes('online')) {
-        score += 12;
+        score += 14;
       }
       if (langPrefix === 'bn') {
-        if (lang === 'bn-bd') score += 16;
+        if (lang === 'bn-bd') score += 18;
         else if (lang === 'bn-in') score += 10;
       } else {
         if (lang === 'en-gb') score += 14;
@@ -578,6 +588,7 @@ export class MetroAudioEngine {
       this.hornOsc1 = hornOsc1;
       this.hornOsc2 = hornOsc2;
       this.hornGain = hornGain;
+      this.hornFilter = hornFilter;
 
       this.initialized = true;
       void this.preloadSfxBuffers();
@@ -777,21 +788,49 @@ export class MetroAudioEngine {
     }
   }
 
+  public setHornStyle(style: HornStyleId): void {
+    this.hornStyle = style;
+  }
+
+  public previewHorn(style: HornStyleId): void {
+    const prev = this.hornStyle;
+    this.hornStyle = style;
+    this.setHorn(true);
+    if (this.hornPreviewTimer) window.clearTimeout(this.hornPreviewTimer);
+    this.hornPreviewTimer = window.setTimeout(() => {
+      this.setHorn(false);
+      this.hornStyle = prev;
+    }, 480);
+  }
+
   public setHorn(active: boolean): void {
     this.unlock();
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    if (this.sfxHornGain) {
+    if (this.hornStyle === 'standard' && this.sfxHornGain) {
       this.sfxHornGain.gain.setTargetAtTime(active ? 0.58 : 0, now, active ? 0.025 : 0.09);
       this.hornGain?.gain.setTargetAtTime(0, now, 0.04);
       return;
     }
-    if (!this.hornGain) return;
-    this.hornGain.gain.setTargetAtTime(active ? 0.22 : 0, now, active ? 0.025 : 0.08);
-    if (active) {
-      this.hornOsc1?.frequency.setValueAtTime(311.13, now);
-      this.hornOsc2?.frequency.setValueAtTime(392.0, now);
+    if (this.sfxHornGain) {
+      this.sfxHornGain.gain.setTargetAtTime(0, now, 0.04);
     }
+    if (!this.hornGain) return;
+    if (active) {
+      const def = getHornById(this.hornStyle);
+      if (this.hornOsc1) {
+        this.hornOsc1.type = def.waveform;
+        this.hornOsc1.frequency.setValueAtTime(def.freq1, now);
+      }
+      if (this.hornOsc2) {
+        this.hornOsc2.type = def.waveform;
+        this.hornOsc2.frequency.setValueAtTime(def.freq2, now);
+      }
+      if (this.hornFilter) {
+        this.hornFilter.frequency.setValueAtTime(this.hornStyle === 'cyber_synth' ? 2100 : 1250, now);
+      }
+    }
+    this.hornGain.gain.setTargetAtTime(active ? 0.24 : 0, now, active ? 0.02 : 0.08);
   }
 
   public playCardTapBeep(isRapidPass = true): void {
@@ -860,26 +899,37 @@ export class MetroAudioEngine {
 
   public playPaChime(): void {
     this.unlock();
-    if (this.playOneShotSfx('pa_chime.wav', 0.48, true)) {
-      return;
-    }
     if (!this.ctx || !this.masterGain || this.muted) return;
     const target = this.paInputGain ?? this.masterGain;
     const now = this.ctx.currentTime;
-    const notes = [523.25, 659.25, 783.99, 1046.5];
+    // Authentic warm metro "Ding-Dong" chime (G5 -> E5) with gentle bell harmonic shimmer
+    const notes = [783.99, 659.25];
     notes.forEach((freq, i) => {
       if (!this.ctx) return;
+      const startAt = now + i * 0.23;
+      const dur = i === 0 ? 0.45 : 0.72;
       const osc = this.ctx.createOscillator();
+      const over = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
+      const overGain = this.ctx.createGain();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + i * 0.15);
-      gain.gain.setValueAtTime(0.001, now + i * 0.15);
-      gain.gain.linearRampToValueAtTime(0.11, now + i * 0.15 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.15 + 0.52);
+      osc.frequency.setValueAtTime(freq, startAt);
+      over.type = 'sine';
+      over.frequency.setValueAtTime(freq * 2.0, startAt);
+      overGain.gain.value = 0.2;
+
+      gain.gain.setValueAtTime(0.001, startAt);
+      gain.gain.linearRampToValueAtTime(0.14, startAt + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.001, startAt + dur);
+
       osc.connect(gain);
+      over.connect(overGain);
+      overGain.connect(gain);
       gain.connect(target);
-      osc.start(now + i * 0.15);
-      osc.stop(now + i * 0.15 + 0.56);
+      osc.start(startAt);
+      over.start(startAt);
+      osc.stop(startAt + dur + 0.04);
+      over.stop(startAt + dur + 0.04);
     });
   }
 
@@ -1089,7 +1139,7 @@ export class MetroAudioEngine {
     return promise;
   }
 
-  /** Native Android Java TextToSpeech playback (works offline inside standalone APK!). */
+  /** Native Android Java TextToSpeech playback (strictly female voices only). */
   private async speakNativeAndroid(text: string, lang: 'bn' | 'en'): Promise<boolean> {
     try {
       await this.initNativeVoices();
@@ -1106,7 +1156,7 @@ export class MetroAudioEngine {
               text,
               lang: 'bn-IN',
               rate: 0.94,
-              pitch: 1.03,
+              pitch: 1.09,
               volume: Math.max(0.2, Math.min(1, this.volume)),
             });
             return true;
@@ -1120,7 +1170,7 @@ export class MetroAudioEngine {
         lang: targetLang,
         voice: picked?.voice,
         rate: lang === 'bn' ? 0.94 : 0.97,
-        pitch: 1.02,
+        pitch: picked?.verifiedFemale ? 1.04 : 1.09,
         volume: Math.max(0.2, Math.min(1, this.volume)),
       });
       return true;
@@ -1135,16 +1185,17 @@ export class MetroAudioEngine {
       return;
     }
     const voice = this.pickFemaleVoice(lang);
-    if (lang === 'bn' && !voice && this.announcementLang === 'both') {
+    // Strictly never fall back to a male/default voice
+    if (!voice) {
       onDone();
       return;
     }
     try {
       const utter = new SpeechSynthesisUtterance(text);
-      utter.lang = lang === 'bn' ? voice?.lang || 'bn-BD' : voice?.lang || 'en-GB';
-      if (voice) utter.voice = voice;
+      utter.lang = lang === 'bn' ? voice.lang || 'bn-BD' : voice.lang || 'en-GB';
+      utter.voice = voice;
       utter.rate = lang === 'bn' ? 0.94 : 0.97;
-      utter.pitch = 1.02;
+      utter.pitch = 1.07;
       utter.volume = Math.min(1, this.volume * 0.95);
       utter.onend = onDone;
       utter.onerror = onDone;

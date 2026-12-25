@@ -962,3 +962,137 @@ export function createConstructionTexture(anisotropy: number): THREE.CanvasTextu
   return finalizeTexture(c, anisotropy, true, 1, 1);
 }
 
+/**
+ * Photorealistic Multi-Layer Dhaka Horizon Skyline Texture (2048x512 RGBA + Emissive Windows)
+ * Features Motijheel towers, Jatiya Sangsad dome silhouettes, Hatirjheel bridges & tropical greenery.
+ */
+export function createDhakaParallaxSkylineTexture(
+  layer: 0 | 1,
+  anisotropy: number
+): { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture } {
+  const W = 2048;
+  const H = 512;
+  const [c, ctx] = makeCanvas(W, H);
+  const [e, ectx] = makeCanvas(W, H);
+
+  ctx.clearRect(0, 0, W, H);
+  ectx.fillStyle = '#000000';
+  ectx.fillRect(0, 0, W, H);
+
+  const isFar = layer === 1;
+  const baseShade = isFar ? '#1e3346' : '#263640';
+  const hiShade = isFar ? '#2c4860' : '#3a4c57';
+  const brickShade = isFar ? '#36434d' : '#58443d';
+
+  // Atmospheric lower haze band
+  const groundFade = ctx.createLinearGradient(0, H * 0.48, 0, H);
+  groundFade.addColorStop(0, 'rgba(20, 32, 42, 0)');
+  groundFade.addColorStop(0.65, isFar ? 'rgba(26, 44, 58, 0.72)' : 'rgba(18, 28, 34, 0.88)');
+  groundFade.addColorStop(1, isFar ? 'rgba(24, 40, 52, 0.96)' : 'rgba(14, 22, 27, 1)');
+  ctx.fillStyle = groundFade;
+  ctx.fillRect(0, H * 0.48, W, H * 0.52);
+
+  // Seamless wrapping tower silhouettes + glass/brick architectural detail
+  const count = isFar ? 68 : 54;
+  for (let i = 0; i < count; i++) {
+    const seed = Math.abs(Math.sin((i + 1) * (isFar ? 41.3 : 27.9)) * 9183.7) % 1;
+    const seed2 = Math.abs(Math.sin((i + 1) * (isFar ? 17.1 : 63.4)) * 5421.3) % 1;
+    const x = Math.floor((i / count) * W);
+    const bw = Math.floor((isFar ? 24 : 30) + seed * (isFar ? 38 : 48));
+    const bh = Math.floor((isFar ? 95 : 75) + seed2 * (isFar ? 245 : 225));
+    const y = H - bh;
+
+    const drawBuildingAt = (bx: number) => {
+      const grad = ctx.createLinearGradient(bx, y, bx + bw, H);
+      const isGlass = seed > 0.48;
+      grad.addColorStop(0, isGlass ? hiShade : brickShade);
+      grad.addColorStop(1, baseShade);
+      ctx.fillStyle = grad;
+      ctx.fillRect(bx, y, bw, bh);
+
+      // Stepped modern crown or rooftop antenna spire
+      if (seed2 > 0.62) {
+        const crownW = Math.floor(bw * 0.64);
+        const crownX = bx + Math.floor((bw - crownW) / 2);
+        ctx.fillStyle = hiShade;
+        ctx.fillRect(crownX, y - 16, crownW, 16);
+        if (seed > 0.78) {
+          ctx.fillRect(bx + bw * 0.5 - 1, y - 42, 2, 28);
+          // Aviation obstruction beacon
+          ectx.fillStyle = '#ef4444';
+          ectx.fillRect(bx + bw * 0.5 - 2, y - 44, 4, 4);
+        }
+      }
+
+      // Iconic Dhaka dome silhouette occasionally
+      if (!isFar && i % 13 === 4) {
+        ctx.fillStyle = '#1b5e46';
+        ctx.beginPath();
+        ctx.arc(bx + bw * 0.5, y, bw * 0.34, Math.PI, 0);
+        ctx.fill();
+      }
+
+      // Crisp micro window grid + night emissive windows
+      const cols = Math.max(2, Math.floor(bw / 8));
+      const rows = Math.max(4, Math.floor(bh / 11));
+      for (let r = 1; r < rows - 1; r++) {
+        for (let col = 0; col < cols; col++) {
+          const wx = bx + 4 + col * 8;
+          const wy = y + 6 + r * 11;
+          if (wx + 4 >= bx + bw) continue;
+          const wRoll = Math.abs(Math.sin(r * 19.3 + col * 37.7 + i * 7.1)) % 1;
+          ctx.fillStyle = isGlass ? 'rgba(130, 200, 235, 0.24)' : 'rgba(15, 23, 30, 0.45)';
+          ctx.fillRect(wx, wy, 4, 6);
+          if (wRoll > (isFar ? 0.58 : 0.48)) {
+            ectx.fillStyle = wRoll > 0.8 ? '#ffd89a' : '#8ee0ff';
+            ectx.fillRect(wx, wy, 4, 6);
+          }
+        }
+      }
+    };
+
+    drawBuildingAt(x);
+    if (x + bw > W) drawBuildingAt(x - W);
+  }
+
+  // Lower lush Dhaka tropical tree canopy edge along bottom strip
+  if (!isFar) {
+    for (let tx = 0; tx < W; tx += 18) {
+      const tr = 12 + (Math.sin(tx * 0.13) * 0.5 + 0.5) * 14;
+      ctx.fillStyle = '#173624';
+      ctx.beginPath();
+      ctx.arc(tx, H - 6, tr, Math.PI, 0);
+      ctx.fill();
+    }
+  }
+
+  const map = finalizeTexture(c, anisotropy, true, isFar ? 2 : 3, 1);
+  const emissiveMap = finalizeTexture(e, anisotropy, true, isFar ? 2 : 3, 1);
+  return { map, emissiveMap };
+}
+
+/** Subtle slanted glass windshield specular glare overlay for cab cockpit realism. */
+export function createCabGlassReflectionTexture(anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 256);
+  ctx.clearRect(0, 0, 512, 256);
+
+  const grad = ctx.createLinearGradient(0, 0, 512, 256);
+  grad.addColorStop(0, 'rgba(180, 232, 255, 0.08)');
+  grad.addColorStop(0.28, 'rgba(255, 255, 255, 0.02)');
+  grad.addColorStop(0.42, 'rgba(210, 244, 255, 0.09)');
+  grad.addColorStop(0.54, 'rgba(255, 255, 255, 0.0)');
+  grad.addColorStop(1, 'rgba(150, 220, 245, 0.05)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Subtle corner glass edge tint
+  const edge = ctx.createRadialGradient(256, 128, 120, 256, 128, 280);
+  edge.addColorStop(0, 'rgba(0,0,0,0)');
+  edge.addColorStop(1, 'rgba(10, 34, 46, 0.16)');
+  ctx.fillStyle = edge;
+  ctx.fillRect(0, 0, 512, 256);
+
+  return finalizeTexture(c, anisotropy, true);
+}
+
+

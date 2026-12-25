@@ -26,7 +26,9 @@ export type MenuTab = 'home' | 'missions' | 'freedrive' | 'tycoon' | 'challenges
 
 export type FarePolicy = 'economy' | 'standard' | 'peak';
 
-export type LiveryId = 'mrt_classic' | 'bijoy_heritage' | 'night_express' | 'monsoon_silver';
+export type LiveryId = 'mrt_classic' | 'padma_bullet' | 'sonar_bangla' | 'cyber_maglev';
+
+export type HornStyleId = 'standard' | 'express_air' | 'sonar_brass' | 'cyber_synth';
 
 export interface StationDef {
   index: number;
@@ -76,6 +78,7 @@ export interface MissionDef {
 export interface LiveryDef {
   id: LiveryId;
   name: string;
+  badge: string;
   subtitle: string;
   price: number;
   bodyHex: string;
@@ -83,8 +86,25 @@ export interface LiveryDef {
   accentStripeHex: string;
   roofHex: string;
   cabFrameHex: string;
+  ledStripHex: string;
+  hudAccent: 'emerald' | 'cyan' | 'gold' | 'violet';
+  noseStyle: 'standard' | 'bullet' | 'executive' | 'cyber';
+  topSpeedKmh: number;
+  accelRating: number;
+  brakeRating: number;
+  comfortRating: number;
   metalness: number;
   roughness: number;
+}
+
+export interface HornDef {
+  id: HornStyleId;
+  name: string;
+  subtitle: string;
+  price: number;
+  freq1: number;
+  freq2: number;
+  waveform: 'sawtooth' | 'triangle' | 'sine' | 'square';
 }
 
 export interface UpgradeState {
@@ -158,6 +178,8 @@ export interface PlayerSave {
   completedMissions: string[];
   ownedLiveries: LiveryId[];
   equippedLivery: LiveryId;
+  ownedHorns: HornStyleId[];
+  equippedHorn: HornStyleId;
   upgrades: UpgradeState;
   tycoon: TycoonState;
   bestStops: number;
@@ -306,4 +328,10 @@ export interface HudSnapshot {
   stationSide: StationDef['side'];
   timeOfDay: TimeOfDayPreset;
   weatherCondition: WeatherCondition;
+  brakeCylinderBar: number;
+  stoppingDistanceM: number;
+  recommendedNotch: NotchValue;
+  etaSeconds: number;
+  equippedTrainId: LiveryId;
+  hudAccent: LiveryDef['hudAccent'];
 }
