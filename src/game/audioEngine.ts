@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
-import type { AnnouncementItem, AnnouncementLang, StationDef } from './types';
+import { getCustomAudioClip } from './customAudioStore';
+import type { AnnouncementItem, AnnouncementLang, PaVoiceStyle, StationDef } from './types';
 
 /**
  * Smooth CWR (Continuous Welded Rail) Web Audio + Native Android / Web Bilingual Female PA Engine.
@@ -17,6 +18,9 @@ export class MetroAudioEngine {
 
   // Metro PA Acoustic Speaker Chain
   private paInputGain: GainNode | null = null;
+  private paMidFilter: BiquadFilterNode | null = null;
+  private paLowpassFilter: BiquadFilterNode | null = null;
+  private paWetGain: GainNode | null = null;
   private activePaSource: AudioBufferSourceNode | null = null;
   private paBufferCache = new Map<string, AudioBuffer>();
   private paInflightCache = new Map<string, Promise<AudioBuffer | null>>();
@@ -51,6 +55,7 @@ export class MetroAudioEngine {
   private volume = 0.85;
   private announcementsEnabled = true;
   private announcementLang: AnnouncementLang = 'both';
+  private paVoiceStyle: PaVoiceStyle = 'studio';
   private serverTtsAvailable = true;
   private readonly isNativeAndroid = Capacitor.isNativePlatform();
 
@@ -370,24 +375,45 @@ export class MetroAudioEngine {
       ambientBus.connect(master);
       this.ambientBusGain = ambientBus;
 
-      // Clean Studio PA Vocal Chain (full warmth, crisp articulation, zero noisy metallic convolver)
+      // Studio / Warm PA / Terminal Vocal Chain (warm acoustic clarity, zero harsh metallic ring)
       const paInput = ctx.createGain();
-      paInput.gain.value = 1.08;
+      paInput.gain.value = 1.1;
       const paHighpass = ctx.createBiquadFilter();
       paHighpass.type = 'highpass';
-      paHighpass.frequency.value = 75;
+      paHighpass.frequency.value = 80;
+      const paMidFilter = ctx.createBiquadFilter();
+      paMidFilter.type = 'peaking';
+      paMidFilter.frequency.value = 2400;
+      paMidFilter.Q.value = 1.1;
+      paMidFilter.gain.value = 1.5;
       const paLowpass = ctx.createBiquadFilter();
       paLowpass.type = 'lowpass';
       paLowpass.frequency.value = 14500;
       const paComp = ctx.createDynamicsCompressor();
-      paComp.threshold.value = -14;
-      paComp.ratio.value = 2.2;
+      paComp.threshold.value = -15;
+      paComp.ratio.value = 2.4;
+
+      const paWetGain = ctx.createGain();
+      paWetGain.gain.value = 0.0;
+      const paConvolver = ctx.createConvolver();
+      paConvolver.buffer = this.createMetroReverbImpulse(ctx);
 
       paInput.connect(paHighpass);
-      paHighpass.connect(paLowpass);
+      paHighpass.connect(paMidFilter);
+      paMidFilter.connect(paLowpass);
       paLowpass.connect(paComp);
       paComp.connect(master);
+
+      // Gentle optional transit cabin acoustic reflection
+      paLowpass.connect(paConvolver);
+      paConvolver.connect(paWetGain);
+      paWetGain.connect(master);
+
       this.paInputGain = paInput;
+      this.paMidFilter = paMidFilter;
+      this.paLowpassFilter = paLowpass;
+      this.paWetGain = paWetGain;
+      this.applyPaVoiceStyle();
 
       // Smooth pink-ish noise buffer (avoids harsh crackling)
       const bufferSize = ctx.sampleRate * 2;
@@ -560,22 +586,54 @@ export class MetroAudioEngine {
     }
   }
 
+  private applyPaVoiceStyle(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.paVoiceStyle === 'studio') {
+      this.paMidFilter?.gain.setTargetAtTime(1.5, now, 0.05);
+      this.paLowpassFilter?.frequency.setTargetAtTime(14500, now, 0.05);
+      this.paWetGain?.gain.setTargetAtTime(0.0, now, 0.05);
+    } else if (this.paVoiceStyle === 'warm_pa') {
+      this.paMidFilter?.gain.setTargetAtTime(2.6, now, 0.05);
+      this.paLowpassFilter?.frequency.setTargetAtTime(8600, now, 0.05);
+      this.paWetGain?.gain.setTargetAtTime(0.14, now, 0.05);
+    } else {
+      // Crisp station terminal acoustics
+      this.paMidFilter?.gain.setTargetAtTime(3.2, now, 0.05);
+      this.paLowpassFilter?.frequency.setTargetAtTime(10200, now, 0.05);
+      this.paWetGain?.gain.setTargetAtTime(0.24, now, 0.05);
+    }
+  }
+
   public setConfig(
     muted: boolean,
     volume: number,
     announcements: boolean,
-    lang: AnnouncementLang = 'both'
+    lang: AnnouncementLang = 'both',
+    paVoiceStyle: PaVoiceStyle = 'studio'
   ): void {
     this.muted = muted;
     this.volume = Math.max(0, Math.min(1, volume));
     this.announcementsEnabled = announcements;
     this.announcementLang = lang;
+    this.paVoiceStyle = paVoiceStyle;
+    this.applyPaVoiceStyle();
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(muted ? 0 : this.volume, this.ctx.currentTime, 0.04);
     }
     if (muted || !announcements) {
       this.stopCurrentPa();
     }
+  }
+
+  public invalidateCustomAudioCache(customKey?: string): void {
+    if (!customKey) {
+      for (const k of Array.from(this.paBufferCache.keys())) {
+        if (k.startsWith('custom:')) this.paBufferCache.delete(k);
+      }
+      return;
+    }
+    this.paBufferCache.delete(`custom:${customKey}`);
   }
 
   private setDucking(active: boolean): void {
@@ -970,6 +1028,25 @@ export class MetroAudioEngine {
     src.stop(now + 0.05);
   }
 
+  public playPantographToggle(up: boolean): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    // Heavy roof vacuum circuit-breaker clunk + pneumatic air hiss
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(up ? 145 : 190, now);
+    osc.frequency.exponentialRampToValueAtTime(up ? 235 : 68, now + 0.14);
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.18);
+    this.playBrakeHiss(0.32);
+  }
+
   private async fetchPaAudioBuffer(
     text: string,
     lang: 'bn' | 'en',
@@ -1118,13 +1195,31 @@ export class MetroAudioEngine {
     return map[station.id] ?? station.nameBn;
   }
 
+  private async fetchCustomClipBuffer(customKey?: string): Promise<AudioBuffer | null> {
+    if (!customKey || !this.ctx) return null;
+    const cacheKey = `custom:${customKey}`;
+    const existing = this.paBufferCache.get(cacheKey);
+    if (existing) return existing;
+    try {
+      const rec = await getCustomAudioClip(customKey);
+      if (!rec) return null;
+      const ab = await rec.blob.arrayBuffer();
+      const decoded = await this.ctx.decodeAudioData(ab.slice(0));
+      this.paBufferCache.set(cacheKey, decoded);
+      return decoded;
+    } catch {
+      return null;
+    }
+  }
+
   public triggerAnnouncement(
     kind: AnnouncementItem['kind'],
     textBn: string,
     textEn: string,
     minBannerMs = 9500,
     stationId?: string,
-    spokenBn?: string
+    spokenBn?: string,
+    customClipKeyOverride?: string
   ): void {
     const seq = ++this.announcementSeq;
     const item: AnnouncementItem = {
@@ -1160,6 +1255,24 @@ export class MetroAudioEngine {
       return undefined;
     };
 
+    const customKey =
+      customClipKeyOverride ??
+      (kind === 'welcome'
+        ? 'welcome'
+        : kind === 'door_closing'
+          ? 'door_closing'
+          : kind === 'ebrake'
+            ? 'ebrake'
+            : kind === 'terminus' && stationId
+              ? `arr_${stationId}`
+              : stationId && kind === 'next_station'
+                ? `next_${stationId}`
+                : stationId && kind === 'arriving'
+                  ? `arr_${stationId}`
+                  : stationId === 'depot-ready'
+                    ? 'depot_ready'
+                    : undefined);
+
     const queue: Array<{ text: string; lang: 'bn' | 'en'; offlineFile?: string }> = [];
     if (this.announcementLang === 'both' || this.announcementLang === 'bn') {
       queue.push({ text: spokenBn ?? textBn, lang: 'bn', offlineFile: fileFor('bn') });
@@ -1168,7 +1281,7 @@ export class MetroAudioEngine {
       queue.push({ text: textEn, lang: 'en', offlineFile: fileFor('en') });
     }
 
-    // Play bundled offline studio WAV first (works 100% offline in Android APK!), then server TTS / native TTS fallback
+    // Priority 0: User custom uploaded MP3/WAV -> 1: Bundled studio WAV -> 2: Server Gemini TTS -> 3: Native Android TTS -> 4: Web Female Speech
     const playStep = async (idx: number) => {
       if (seq !== this.announcementSeq || this.muted || !this.announcementsEnabled) {
         this.setDucking(false);
@@ -1190,8 +1303,30 @@ export class MetroAudioEngine {
         this.activePaSource = null;
         this.speakQueueTimer = window.setTimeout(() => {
           void playStep(idx + 1);
-        }, 360);
+        }, 340);
       };
+
+      // 0) Custom user-uploaded MP3/WAV from IndexedDB (single custom clip replaces full announcement step cleanly)
+      if (idx === 0 && customKey) {
+        const customBuf = await this.fetchCustomClipBuffer(customKey);
+        if (customBuf && this.ctx && this.paInputGain && seq === this.announcementSeq) {
+          try {
+            if (this.ctx.state === 'suspended') await this.ctx.resume();
+            const src = this.ctx.createBufferSource();
+            src.buffer = customBuf;
+            src.connect(this.paInputGain);
+            src.onended = () => {
+              this.activePaSource = null;
+              void playStep(queue.length);
+            };
+            this.activePaSource = src;
+            src.start(0);
+            return;
+          } catch {
+            // continue fallback
+          }
+        }
+      }
 
       // 1) Bundled studio female WAV (public/audio/pa/*.wav) — works offline on Android APK & Web!
       const offlineBuf = await this.fetchOfflinePaBuffer(entry.offlineFile);
@@ -1245,6 +1380,17 @@ export class MetroAudioEngine {
     }, 640);
   }
 
+  public previewAnnouncementClip(
+    customKey: string,
+    kind: AnnouncementItem['kind'],
+    textBn: string,
+    textEn: string,
+    station?: StationDef
+  ): void {
+    const spokenBn = station ? textBn.replace(station.nameBn, this.getSpokenStationNameBn(station)) : textBn;
+    this.triggerAnnouncement(kind, textBn, textEn, 8500, station?.id, spokenBn, customKey);
+  }
+
   public announceWelcome(destination: StationDef, isExpress = false): void {
     const destSpoken = this.getSpokenStationNameBn(destination);
     this.triggerAnnouncement(
@@ -1266,24 +1412,37 @@ export class MetroAudioEngine {
   public announceDoorClosing(): void {
     this.triggerAnnouncement(
       'door_closing',
-      'দরজা বন্ধ হচ্ছে, অনুগ্রহ করে হলুদ দাগের ভেতরে নিরাপদে দাঁড়ান।',
-      'Doors closing. Stand clear.',
+      'দরজা বন্ধ হচ্ছে, অনুগ্রহ করে নিরাপদ দূরত্বে দাঁড়ান।',
+      'Doors closing. Please stand clear of the doors.',
       8000,
       undefined,
-      'দরজা বন্ধ হচ্ছে। অনুগ্রহ করে, হলুদ দাগের ভেতরে, নিরাপদে দাঁড়ান।'
+      'দরজা বন্ধ হচ্ছে। অনুগ্রহ করে, নিরাপদ দূরত্বে, হলুদ দাগের ভেতরে দাঁড়ান।'
     );
   }
 
   public announceStation(station: StationDef, arriving: boolean, isTerminus = false): void {
     const spokenName = this.getSpokenStationNameBn(station);
+    const doorSideBn =
+      station.side === 'left'
+        ? 'দরজা বাম দিকে খুলবে'
+        : station.side === 'center'
+          ? 'প্ল্যাটফর্মের দরজা সামনে খুলবে'
+          : 'দরজা ডান দিকে খুলবে';
+    const doorSideEn =
+      station.side === 'left'
+        ? 'Doors will open on the left.'
+        : station.side === 'center'
+          ? 'Doors will open at center platform.'
+          : 'Doors will open on the right.';
+
     if (isTerminus && arriving) {
       this.triggerAnnouncement(
         'terminus',
-        `আমরা এখন শেষ স্টেশন ${station.nameBn}-এ পৌঁছাচ্ছি। নামার সময় নিজের জিনিসপত্র সাথে নিন, ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ!`,
-        `Arriving terminal: ${station.nameEn}. Thank you.`,
+        `আমরা এখন শেষ স্টেশন ${station.nameBn}-এ পৌঁছাচ্ছি। ${doorSideBn}। নামার সময় নিজের জিনিসপত্র সাথে নিন, ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ!`,
+        `Arriving terminal: ${station.nameEn}. ${doorSideEn} Thank you.`,
         13500,
         station.id,
-        `আমরা এখন, শেষ স্টেশন — ${spokenName} — পৌঁছাচ্ছি। নামার সময় নিজের জিনিসপত্র সাথে নিন। ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ।`
+        `আমরা এখন, শেষ স্টেশন — ${spokenName} — পৌঁছাচ্ছি। ${doorSideBn}। নামার সময় নিজের জিনিসপত্র সাথে নিন। ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ।`
       );
       return;
     }
@@ -1291,20 +1450,20 @@ export class MetroAudioEngine {
     if (arriving) {
       this.triggerAnnouncement(
         'arriving',
-        `আমরা এখন ${station.nameBn} স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে, নামার সময় একটু দেখে নামবেন।`,
-        `Arriving: ${station.nameEn}. Doors right.`,
+        `আমরা এখন ${station.nameBn} স্টেশনে পৌঁছাচ্ছি। ${doorSideBn}, নামার সময় একটু দেখে নামবেন।`,
+        `Arriving: ${station.nameEn}. ${doorSideEn}`,
         11500,
         station.id,
-        `আমরা এখন — ${spokenName} — স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে। নামার সময় একটু দেখে নামবেন।`
+        `আমরা এখন — ${spokenName} — স্টেশনে পৌঁছাচ্ছি। ${doorSideBn}। নামার সময় একটু দেখে নামবেন।`
       );
     } else {
       this.triggerAnnouncement(
         'next_station',
-        `পরবর্তী স্টেশন, ${station.nameBn}। দরজা ডান দিকে খুলবে।`,
-        `Next station: ${station.nameEn}.`,
+        `পরবর্তী স্টেশন, ${station.nameBn}। ${doorSideBn}।`,
+        `Next station: ${station.nameEn}. ${doorSideEn}`,
         9000,
         station.id,
-        `পরবর্তী স্টেশন — ${spokenName}। দরজা ডান দিকে খুলবে।`
+        `পরবর্তী স্টেশন — ${spokenName}। ${doorSideBn}।`
       );
     }
   }

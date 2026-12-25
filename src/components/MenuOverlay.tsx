@@ -8,9 +8,7 @@ import {
   Gauge,
   Moon,
   Play,
-  RotateCcw,
   Settings as SettingsIcon,
-  Shield,
   Sun,
   Sunset,
   TrainFront,
@@ -35,17 +33,17 @@ import {
   WEATHER_META,
 } from '../game/mrtData';
 import type {
-  ControlMode,
   FarePolicy,
-  GraphicsQualitySetting,
   LiveryId,
   MenuTab,
   MissionDef,
   PlayerSave,
   ServicePattern,
-  UiScaleSetting,
+  TimeOfDayPreset,
+  WeatherCondition,
   WeatherPreset,
 } from '../game/types';
+import { ProSettingsModal } from './ProSettingsModal';
 
 interface MenuOverlayProps {
   save: PlayerSave;
@@ -54,6 +52,9 @@ interface MenuOverlayProps {
   onStartMission: (mission: MissionDef) => void;
   onStartFreeDrive: (startStationIdx: number, weather: WeatherPreset, pattern?: ServicePattern) => void;
   onPreviewWeather: (weather: WeatherPreset) => void;
+  onApplyEnvironment: (timeOfDay: TimeOfDayPreset, weatherCondition: WeatherCondition) => void;
+  onPreviewClip: (clipKey: string) => void;
+  onInvalidateCustomAudio: (clipKey?: string) => void;
   onBuyUpgrade: (key: 'braking' | 'acceleration' | 'headlights') => void;
   onSelectOrBuyLivery: (id: LiveryId) => void;
   onBuyFleetTrain: () => void;
@@ -79,6 +80,9 @@ export function MenuOverlay({
   onStartMission,
   onStartFreeDrive,
   onPreviewWeather,
+  onApplyEnvironment,
+  onPreviewClip,
+  onInvalidateCustomAudio,
   onBuyUpgrade,
   onSelectOrBuyLivery,
   onBuyFleetTrain,
@@ -875,173 +879,15 @@ export function MenuOverlay({
           )}
 
           {tab === 'settings' && (
-            <div className="p-5 rounded-xl bg-[#061813]/88 border border-emerald-500/25 max-w-xl space-y-5">
-              <h2 className="font-display text-lg font-bold text-white">Simulator Settings</h2>
-
-              <div>
-                <div className="text-xs font-medium text-emerald-300 mb-2">Cab Control Mode</div>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      { id: 'pro', title: 'Pro Notch Mode', desc: '9-step P4..N..B4 + Reverser' },
-                      { id: 'casual', title: 'Casual Mode', desc: 'Smooth slider + cruise assist' },
-                    ] as Array<{ id: ControlMode; title: string; desc: string }>
-                  ).map((cm) => (
-                    <button
-                      key={cm.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ controlMode: cm.id })}
-                      className={`p-3 rounded-lg border text-left cursor-pointer transition-colors ${
-                        save.settings.controlMode === cm.id
-                          ? 'bg-emerald-600/35 border-emerald-400 text-white'
-                          : 'bg-[#09201a] border-emerald-500/20 text-emerald-100/80'
-                      }`}
-                    >
-                      <div className="text-xs font-bold">{cm.title}</div>
-                      <div className="text-[11px] text-emerald-200/75 mt-0.5">{cm.desc}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-3">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-emerald-200">Master Volume</span>
-                  <span className="font-mono-tab text-white">
-                    {Math.round(save.settings.volume * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={save.settings.volume}
-                  onChange={(e) => onUpdateSettings({ volume: Number(e.target.value) })}
-                  className="w-full metro-slider"
-                />
-              </div>
-
-              <div className="flex items-center justify-between py-2 border-t border-emerald-500/15">
-                <div>
-                  <div className="text-xs font-semibold text-white">Bilingual Female Station Announcements</div>
-                  <div className="text-[11px] text-emerald-200/70">Studio-grade Bangla & English female metro PA voices with speaker acoustics</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onUpdateSettings({ announcements: !save.settings.announcements })}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                    save.settings.announcements
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-[#0b231d] text-emerald-200/70'
-                  }`}
-                >
-                  {save.settings.announcements ? 'On' : 'Off'}
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pb-1">
-                <div className="text-xs text-emerald-200/85">PA Language</div>
-                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#09201a] border border-emerald-500/20">
-                  {(
-                    [
-                      { id: 'both', label: 'BN + EN' },
-                      { id: 'bn', label: 'বাংলা' },
-                      { id: 'en', label: 'English' },
-                    ] as const
-                  ).map((lang) => (
-                    <button
-                      key={lang.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ announcementLang: lang.id })}
-                      className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                        (save.settings.announcementLang ?? 'both') === lang.id
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-emerald-200/75 hover:text-white'
-                      }`}
-                    >
-                      {lang.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 py-2 border-t border-emerald-500/15">
-                <div>
-                  <div className="text-xs font-semibold text-white">Graphics Quality & Phone Scaler</div>
-                  <div className="text-[11px] text-emerald-200/70">Auto adapts bloom & shadows to maintain smooth FPS</div>
-                </div>
-                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#09201a] border border-emerald-500/20">
-                  {(
-                    [
-                      { id: 'auto', label: 'Auto' },
-                      { id: 'ultra', label: 'Ultra' },
-                      { id: 'high', label: 'High' },
-                      { id: 'balanced', label: 'Bal' },
-                    ] as Array<{ id: GraphicsQualitySetting; label: string }>
-                  ).map((q) => (
-                    <button
-                      key={q.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ graphicsQuality: q.id })}
-                      className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                        (save.settings.graphicsQuality ?? 'auto') === q.id
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-emerald-200/75 hover:text-white'
-                      }`}
-                    >
-                      {q.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pb-1">
-                <div>
-                  <div className="text-xs font-semibold text-white">Display Auto-Scale</div>
-                  <div className="text-[11px] text-emerald-200/70">Fit HUD controls cleanly to any phone screen size</div>
-                </div>
-                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#09201a] border border-emerald-500/20">
-                  {(
-                    [
-                      { id: 'auto', label: 'Auto Fit' },
-                      { id: 0.85, label: '85%' },
-                      { id: 0.95, label: '95%' },
-                      { id: 1, label: '100%' },
-                      { id: 1.1, label: '110%' },
-                    ] as Array<{ id: UiScaleSetting; label: string }>
-                  ).map((sc) => (
-                    <button
-                      key={String(sc.id)}
-                      type="button"
-                      onClick={() => onUpdateSettings({ uiScale: sc.id })}
-                      className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                        (save.settings.uiScale ?? 'auto') === sc.id
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-emerald-200/75 hover:text-white'
-                      }`}
-                    >
-                      {sc.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-emerald-500/15 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-[11px] text-emerald-200/70">
-                  <Shield className="w-4 h-4 text-emerald-400" />
-                  <span>Package: com.techsomadhan.dhakametropro</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={onResetSave}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900/70 border border-red-500/30 text-red-200 text-xs font-semibold cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset Progress</span>
-                </button>
-              </div>
-            </div>
+            <ProSettingsModal
+              inline
+              save={save}
+              onUpdateSettings={onUpdateSettings}
+              onApplyEnvironment={onApplyEnvironment}
+              onPreviewClip={onPreviewClip}
+              onInvalidateCustomAudio={onInvalidateCustomAudio}
+              onResetSave={onResetSave}
+            />
           )}
         </div>
       </div>

@@ -757,3 +757,208 @@ export function loadImageAsync(url: string): Promise<HTMLImageElement> {
     img.src = url;
   });
 }
+
+/** Brick & concrete Dhaka apartment facade with recessed balconies & AC units. */
+export function createBrickApartmentTextures(anisotropy: number): {
+  map: THREE.CanvasTexture;
+  emissiveMap: THREE.CanvasTexture;
+} {
+  const [c, ctx] = makeCanvas(512, 512);
+  const [e, ectx] = makeCanvas(512, 512);
+
+  // Terracotta brick & cream plaster base
+  ctx.fillStyle = '#b9694c';
+  ctx.fillRect(0, 0, 512, 512);
+  ectx.fillStyle = '#000000';
+  ectx.fillRect(0, 0, 512, 512);
+
+  // Subtle brick mortar bands
+  ctx.fillStyle = 'rgba(72, 32, 22, 0.22)';
+  for (let y = 0; y < 512; y += 16) {
+    ctx.fillRect(0, y, 512, 2);
+  }
+
+  const rows = 8;
+  const cols = 4;
+  const cellW = 512 / cols;
+  const cellH = 512 / rows;
+
+  for (let r = 0; r < rows; r++) {
+    // Concrete floor slab trim
+    ctx.fillStyle = '#d8cec4';
+    ctx.fillRect(0, r * cellH, 512, 8);
+
+    for (let col = 0; col < cols; col++) {
+      const bx = col * cellW + 14;
+      const by = r * cellH + 14;
+      const bw = cellW - 28;
+      const bh = cellH - 22;
+
+      // Recessed balcony / window opening
+      ctx.fillStyle = '#243038';
+      ctx.fillRect(bx, by, bw, bh);
+
+      // Balcony railing
+      ctx.fillStyle = '#9aa5aa';
+      ctx.fillRect(bx, by + bh - 14, bw, 4);
+      for (let rx = bx + 6; rx < bx + bw; rx += 10) {
+        ctx.fillRect(rx, by + bh - 14, 2, 14);
+      }
+
+      // Split AC outdoor compressor unit on alternate balconies
+      if ((r + col) % 3 === 0) {
+        ctx.fillStyle = '#e5e7eb';
+        ctx.fillRect(bx + bw - 18, by + 4, 15, 11);
+      }
+
+      const seed = ((r * 19 + col * 37) % 13) / 13;
+      if (seed > 0.34) {
+        const warm = seed > 0.62;
+        ectx.fillStyle = warm ? '#ffcf86' : '#a7e2f8';
+        ectx.fillRect(bx + 3, by + 3, bw - 22, bh - 18);
+      }
+    }
+  }
+
+  return {
+    map: finalizeTexture(c, anisotropy, true, 1, 1),
+    emissiveMap: finalizeTexture(e, anisotropy, true, 1, 1),
+  };
+}
+
+/** Modern tinted glass corporate skyscraper facade with aluminum mullions. */
+export function createGlassTowerTextures(anisotropy: number): {
+  map: THREE.CanvasTexture;
+  emissiveMap: THREE.CanvasTexture;
+} {
+  const [c, ctx] = makeCanvas(512, 512);
+  const [e, ectx] = makeCanvas(512, 512);
+
+  const grad = ctx.createLinearGradient(0, 0, 512, 512);
+  grad.addColorStop(0, '#133a52');
+  grad.addColorStop(0.5, '#1e5b73');
+  grad.addColorStop(1, '#0d2b3e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 512, 512);
+
+  ectx.fillStyle = '#000000';
+  ectx.fillRect(0, 0, 512, 512);
+
+  const rows = 10;
+  const cols = 8;
+  const cw = 512 / cols;
+  const ch = 512 / rows;
+
+  for (let r = 0; r < rows; r++) {
+    // Structural spandrel band
+    ctx.fillStyle = '#0a1f2d';
+    ctx.fillRect(0, r * ch, 512, 10);
+    for (let col = 0; col < cols; col++) {
+      const gx = col * cw + 4;
+      const gy = r * ch + 11;
+      const gw = cw - 8;
+      const gh = ch - 13;
+
+      ctx.fillStyle = (r + col) % 2 === 0 ? 'rgba(130, 210, 240, 0.22)' : 'rgba(90, 175, 215, 0.14)';
+      ctx.fillRect(gx, gy, gw, gh);
+
+      const hash = ((r * 41 + col * 29) % 11) / 11;
+      if (hash > 0.36) {
+        ectx.fillStyle = hash > 0.7 ? '#b8f3ff' : '#ffd89a';
+        ectx.fillRect(gx + 2, gy + 2, gw - 4, gh - 4);
+      }
+    }
+  }
+
+  return {
+    map: finalizeTexture(c, anisotropy, true, 1, 1),
+    emissiveMap: finalizeTexture(e, anisotropy, true, 1, 1),
+  };
+}
+
+/** Commercial Dhaka shopping mall / plaza facade + colorful Bengali & English shop signs. */
+export function createCommercialPlazaTextures(anisotropy: number): {
+  map: THREE.CanvasTexture;
+  emissiveMap: THREE.CanvasTexture;
+  signTex: THREE.CanvasTexture;
+} {
+  const [c, ctx] = makeCanvas(512, 512);
+  const [e, ectx] = makeCanvas(512, 512);
+
+  ctx.fillStyle = '#dfd8cc';
+  ctx.fillRect(0, 0, 512, 512);
+  ectx.fillStyle = '#000000';
+  ectx.fillRect(0, 0, 512, 512);
+
+  // Upper commercial floors
+  const palette = ['#0284c7', '#059669', '#d97706', '#dc2626', '#7c3aed'];
+  for (let r = 0; r < 6; r++) {
+    const y = r * 84;
+    ctx.fillStyle = '#25323b';
+    ctx.fillRect(20, y + 14, 472, 48);
+    ectx.fillStyle = r >= 4 ? '#fff1c9' : '#bae6fd';
+    ectx.fillRect(24, y + 18, 464, 40);
+
+    // Colorful commercial fascia band
+    ctx.fillStyle = palette[r % palette.length];
+    ctx.fillRect(14, y + 64, 484, 14);
+    ectx.fillStyle = palette[r % palette.length];
+    ectx.fillRect(14, y + 64, 484, 14);
+  }
+
+  // Rooftop / Facade vibrant Dhaka shop billboard atlas
+  const [sc, sctx] = makeCanvas(512, 192);
+  sctx.fillStyle = '#041b15';
+  sctx.fillRect(0, 0, 512, 192);
+  sctx.strokeStyle = '#10b981';
+  sctx.lineWidth = 6;
+  sctx.strokeRect(4, 4, 504, 184);
+
+  sctx.fillStyle = '#f59e0b';
+  sctx.fillRect(18, 18, 476, 56);
+  sctx.fillStyle = '#05110e';
+  sctx.font = '800 30px "Noto Sans Bengali", sans-serif';
+  sctx.textAlign = 'center';
+  sctx.textBaseline = 'middle';
+  sctx.fillText('ঢাকা মেট্রো শপিং কমপ্লেক্স • মিরপুর', 256, 46);
+
+  sctx.fillStyle = '#38bdf8';
+  sctx.font = '800 26px "Oxanium", sans-serif';
+  sctx.fillText('CITY PLAZA · BANK · CAFE · DIGITAL', 256, 114);
+
+  sctx.fillStyle = '#10b981';
+  sctx.font = '700 20px "Noto Sans Bengali", sans-serif';
+  sctx.fillText('স্বাগতম · ২৪ ঘণ্টা খোলা · এয়ার কন্ডিশন্ড', 256, 156);
+
+  return {
+    map: finalizeTexture(c, anisotropy, true, 1, 1),
+    emissiveMap: finalizeTexture(e, anisotropy, true, 1, 1),
+    signTex: finalizeTexture(sc, anisotropy, true, 1, 1),
+  };
+}
+
+/** Under-construction Dhaka high-rise exposed slabs & safety netting texture. */
+export function createConstructionTexture(anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 512);
+  ctx.fillStyle = '#7b807d';
+  ctx.fillRect(0, 0, 256, 512);
+
+  for (let y = 0; y < 512; y += 64) {
+    // Open concrete slab edge
+    ctx.fillStyle = '#9ca3af';
+    ctx.fillRect(0, y, 256, 12);
+    // Dark interior hollow bay
+    ctx.fillStyle = '#292e30';
+    ctx.fillRect(12, y + 12, 232, 50);
+    // Green / Orange construction safety netting & bamboo/steel scaffolding grid
+    ctx.fillStyle = y % 128 === 0 ? 'rgba(249, 115, 22, 0.55)' : 'rgba(16, 185, 129, 0.45)';
+    ctx.fillRect(10, y + 26, 236, 26);
+    ctx.fillStyle = '#57534e';
+    for (let x = 24; x < 240; x += 52) {
+      ctx.fillRect(x, y + 10, 8, 54);
+    }
+  }
+
+  return finalizeTexture(c, anisotropy, true, 1, 1);
+}
+

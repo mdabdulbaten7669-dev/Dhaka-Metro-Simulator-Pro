@@ -29,9 +29,13 @@ import {
   buildPbrMapsFromImage,
   CabClusterCanvas,
   createArrivalBoardTexture,
+  createBrickApartmentTextures,
   createBuildingFacadeTextures,
+  createCommercialPlazaTextures,
   createConcreteTexture,
+  createConstructionTexture,
   createContactShadowTexture,
+  createGlassTowerTextures,
   createMrtRouteStripTexture,
   createPillarLabelTexture,
   createRoadTexture,
@@ -51,7 +55,9 @@ import type {
   CardTapEvent,
   ControlMode,
   DirectionMode,
+  DrawDistanceSetting,
   DriverTask,
+  FpsLimitSetting,
   HeadlightMode,
   HudSnapshot,
   LiveryDef,
@@ -61,9 +67,12 @@ import type {
   QualityTier,
   RunResultSummary,
   ServicePattern,
+  ShadowResolutionSetting,
   SignalAspect,
   StationDef,
   StopEvaluation,
+  TimeOfDayPreset,
+  WeatherCondition,
   WeatherPreset,
 } from './types';
 
@@ -181,6 +190,10 @@ export class DhakaMetroEngine {
   private cabFrameMat!: THREE.MeshStandardMaterial;
   private windowEmissiveMat!: THREE.MeshStandardMaterial;
   private buildingMat!: THREE.MeshStandardMaterial;
+  private glassTowerMat!: THREE.MeshStandardMaterial;
+  private commercialMat!: THREE.MeshStandardMaterial;
+  private billboardMat!: THREE.MeshStandardMaterial;
+  private constructionMat!: THREE.MeshStandardMaterial;
   private concreteMat!: THREE.MeshStandardMaterial;
   private roadMat!: THREE.MeshStandardMaterial;
   private trackMat!: THREE.MeshStandardMaterial;
@@ -211,11 +224,19 @@ export class DhakaMetroEngine {
   private catenaryWires!: THREE.InstancedMesh;
   private streetLamps!: THREE.InstancedMesh;
   private buildings!: THREE.InstancedMesh;
+  private glassTowers!: THREE.InstancedMesh;
+  private commercialPlazas!: THREE.InstancedMesh;
+  private rooftopBillboards!: THREE.InstancedMesh;
+  private rooftopGardens!: THREE.InstancedMesh;
+  private constructionTowers!: THREE.InstancedMesh;
+  private craneMasts!: THREE.InstancedMesh;
+  private craneJibs!: THREE.InstancedMesh;
   private waterTanks!: THREE.InstancedMesh;
   private treeTrunks!: THREE.InstancedMesh;
   private treeCanopies!: THREE.InstancedMesh;
   private mosquesGroup!: THREE.Group;
   private flyoversGroup!: THREE.Group;
+  private footOverbridgesGroup!: THREE.Group;
   private depotGroup!: THREE.Group;
   private trafficMeshes!: THREE.InstancedMesh;
   private trafficLights!: THREE.InstancedMesh;
@@ -335,11 +356,17 @@ export class DhakaMetroEngine {
   private atoDwellTimer = 0;
   private controlMode: ControlMode = 'pro';
   private weather: WeatherPreset = 'morning';
+  private timeOfDay: TimeOfDayPreset = 'morning';
+  private weatherCondition: WeatherCondition = 'clear';
   private cameraMode: CameraMode = 'cab';
   private headlightsOn = true;
   private headlightMode: HeadlightMode = 1; // 0=off, 1=low, 2=high
   private cabinLightsOn = true;
   private wipersOn = false;
+  private pantographUp = true;
+  private pantographLift = 1;
+  private energyUsedKwh = 0;
+  private energyRegenKwh = 0;
   private doorsOpen = false;
   private doorProgress = 0;
   private boardingProgress = 0;
@@ -376,6 +403,7 @@ export class DhakaMetroEngine {
   private rainDropSparkCooldown = 0;
   private lastClusterUpdate = 0;
   private lastHudPush = 0;
+  private lastRenderMs = 0;
   private currentSave: PlayerSave;
   private lastCorridorSnapZ = -999999;
 
@@ -401,10 +429,13 @@ export class DhakaMetroEngine {
       initialSave.settings.muted,
       initialSave.settings.volume,
       initialSave.settings.announcements,
-      initialSave.settings.announcementLang ?? 'both'
+      initialSave.settings.announcementLang ?? 'both',
+      initialSave.settings.paVoiceStyle ?? 'studio'
     );
     this.controlMode = initialSave.settings.controlMode;
     this.weather = initialSave.settings.defaultWeather;
+    this.timeOfDay = initialSave.settings.timeOfDay ?? 'morning';
+    this.weatherCondition = initialSave.settings.weatherCondition ?? (this.weather === 'monsoon' ? 'rain' : 'clear');
 
     this.sparkVel = new Float32Array(28 * 3);
     this.sparkLife = new Float32Array(28);
@@ -429,7 +460,8 @@ export class DhakaMetroEngine {
           ? 'ultra'
           : initialSave.settings.graphicsQuality
     );
-    this.applyWeather(this.weather);
+    this.applyGraphicsSettings();
+    this.applyEnvironment(this.timeOfDay, this.weatherCondition);
     this.updateCorridorGeometry(0, true);
     this.updateTrainTransform(0);
     this.pushHudSnapshot(true);
@@ -595,14 +627,62 @@ export class DhakaMetroEngine {
 
   private buildSharedMaterials(): void {
     const facade = createBuildingFacadeTextures(this.maxAnisotropy);
-    this.texturesToDispose.push(facade.map, facade.emissiveMap);
+    const brickTex = createBrickApartmentTextures(this.maxAnisotropy);
+    const glassTex = createGlassTowerTextures(this.maxAnisotropy);
+    const commTex = createCommercialPlazaTextures(this.maxAnisotropy);
+    const constTex = createConstructionTexture(this.maxAnisotropy);
+    this.texturesToDispose.push(
+      facade.map,
+      facade.emissiveMap,
+      brickTex.map,
+      brickTex.emissiveMap,
+      glassTex.map,
+      glassTex.emissiveMap,
+      commTex.map,
+      commTex.emissiveMap,
+      commTex.signTex,
+      constTex
+    );
 
     this.buildingMat = new THREE.MeshStandardMaterial({
-      map: facade.map,
+      map: brickTex.map,
       emissive: new THREE.Color(0xffdfa8),
-      emissiveMap: facade.emissiveMap,
+      emissiveMap: brickTex.emissiveMap,
       emissiveIntensity: 0.0,
-      roughness: 0.78,
+      roughness: 0.8,
+      metalness: 0.08,
+    });
+
+    this.glassTowerMat = new THREE.MeshStandardMaterial({
+      map: glassTex.map,
+      emissive: new THREE.Color(0xdaf4ff),
+      emissiveMap: glassTex.emissiveMap,
+      emissiveIntensity: 0.15,
+      roughness: 0.14,
+      metalness: 0.86,
+      envMapIntensity: 1.35,
+    });
+
+    this.commercialMat = new THREE.MeshStandardMaterial({
+      map: commTex.map,
+      emissive: new THREE.Color(0xfff1cc),
+      emissiveMap: commTex.emissiveMap,
+      emissiveIntensity: 0.12,
+      roughness: 0.56,
+      metalness: 0.22,
+    });
+
+    this.billboardMat = new THREE.MeshStandardMaterial({
+      map: commTex.signTex,
+      emissiveMap: commTex.signTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 0.45,
+      roughness: 0.3,
+    });
+
+    this.constructionMat = new THREE.MeshStandardMaterial({
+      map: constTex,
+      roughness: 0.9,
       metalness: 0.12,
     });
 
@@ -658,6 +738,10 @@ export class DhakaMetroEngine {
 
     this.materialsToDispose.push(
       this.buildingMat,
+      this.glassTowerMat,
+      this.commercialMat,
+      this.billboardMat,
+      this.constructionMat,
       this.bodyMat,
       this.primaryStripeMat,
       this.accentStripeMat,
@@ -811,16 +895,48 @@ export class DhakaMetroEngine {
     this.streetLamps = new THREE.InstancedMesh(lampGeo, lampMat, MAST_COUNT * 2);
     this.streetLamps.frustumCulled = false;
 
-    // Multi-layered Dhaka skyline buildings + rooftop water tanks (180 instanced)
+    // Diverse Dhaka Cityscape Pools (Residential brick/concrete + gardens + water tanks, Glass Towers, Commercial Plazas + signs, Construction Sites + cranes)
     const bGeo = new THREE.BoxGeometry(1, 1, 1);
     bGeo.translate(0, 0.5, 0); // Pivot at bottom-center
-    this.buildings = new THREE.InstancedMesh(bGeo, this.buildingMat, 180);
+    this.buildings = new THREE.InstancedMesh(bGeo, this.buildingMat, 100);
     this.buildings.receiveShadow = true;
     this.buildings.frustumCulled = false;
 
+    this.glassTowers = new THREE.InstancedMesh(bGeo, this.glassTowerMat, 70);
+    this.glassTowers.receiveShadow = true;
+    this.glassTowers.frustumCulled = false;
+
+    this.commercialPlazas = new THREE.InstancedMesh(bGeo, this.commercialMat, 48);
+    this.commercialPlazas.receiveShadow = true;
+    this.commercialPlazas.frustumCulled = false;
+
+    const signGeo = new THREE.BoxGeometry(1, 1, 0.4);
+    signGeo.translate(0, 0.5, 0);
+    this.rooftopBillboards = new THREE.InstancedMesh(signGeo, this.billboardMat, 48);
+    this.rooftopBillboards.frustumCulled = false;
+
+    const gardenMat = new THREE.MeshStandardMaterial({ color: 0x2f7d40, roughness: 0.85 });
+    const gardenGeo = new THREE.BoxGeometry(1, 0.55, 1);
+    gardenGeo.translate(0, 0.275, 0);
+    this.rooftopGardens = new THREE.InstancedMesh(gardenGeo, gardenMat, 100);
+    this.rooftopGardens.frustumCulled = false;
+
+    this.constructionTowers = new THREE.InstancedMesh(bGeo, this.constructionMat, 20);
+    this.constructionTowers.frustumCulled = false;
+
+    const craneMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.4, metalness: 0.45 });
+    const craneMastGeo = new THREE.BoxGeometry(0.9, 14, 0.9);
+    craneMastGeo.translate(0, 7, 0);
+    this.craneMasts = new THREE.InstancedMesh(craneMastGeo, craneMat, 20);
+    this.craneMasts.frustumCulled = false;
+    const craneJibGeo = new THREE.BoxGeometry(18, 0.9, 0.9);
+    this.craneJibs = new THREE.InstancedMesh(craneJibGeo, craneMat, 20);
+    this.craneJibs.frustumCulled = false;
+    this.materialsToDispose.push(gardenMat, craneMat);
+
     const tankGeo = new THREE.CylinderGeometry(0.85, 0.85, 1.9, 10);
     tankGeo.translate(0, 0.95, 0);
-    this.waterTanks = new THREE.InstancedMesh(tankGeo, tankMat, 180);
+    this.waterTanks = new THREE.InstancedMesh(tankGeo, tankMat, 100);
     this.waterTanks.frustumCulled = false;
 
     // Roadside Dhaka trees (composite trunk + multi-lobe canopy)
@@ -887,6 +1003,13 @@ export class DhakaMetroEngine {
       this.catenaryWires,
       this.streetLamps,
       this.buildings,
+      this.glassTowers,
+      this.commercialPlazas,
+      this.rooftopBillboards,
+      this.rooftopGardens,
+      this.constructionTowers,
+      this.craneMasts,
+      this.craneJibs,
       this.waterTanks,
       this.treeTrunks,
       this.treeCanopies,
@@ -907,6 +1030,10 @@ export class DhakaMetroEngine {
       wireGeo,
       lampGeo,
       bGeo,
+      signGeo,
+      gardenGeo,
+      craneMastGeo,
+      craneJibGeo,
       tankGeo,
       trunkGeo,
       canopyGeo,
@@ -981,6 +1108,34 @@ export class DhakaMetroEngine {
       this.flyoversGroup.add(f);
     });
     this.scene.add(this.flyoversGroup);
+
+    // Pedestrian Foot-Overbridges spanning the road corridor beneath MRT viaduct
+    this.footOverbridgesGroup = new THREE.Group();
+    const steelBridgeMat = new THREE.MeshStandardMaterial({ color: 0x0e7490, roughness: 0.42, metalness: 0.65 });
+    const bridgeRoofMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.5 });
+    this.materialsToDispose.push(steelBridgeMat, bridgeRoofMat);
+
+    const bridgeZs = [750, 2100, 3450, 5250, 6650, 8800, 10050, 11500, 12850, 14250, 16550, 19250];
+    bridgeZs.forEach((z) => {
+      const b = new THREE.Group();
+      const span = new THREE.Mesh(new THREE.BoxGeometry(28, 0.45, 3.1), steelBridgeMat);
+      span.position.y = 5.4;
+      const canopy = new THREE.Mesh(new THREE.BoxGeometry(28.6, 0.25, 3.5), bridgeRoofMat);
+      canopy.position.y = 7.7;
+      const railF = new THREE.Mesh(new THREE.BoxGeometry(28, 1.0, 0.14), steelBridgeMat);
+      railF.position.set(0, 6.0, 1.5);
+      const railB = railF.clone();
+      railB.position.z = -1.5;
+      const stairL = new THREE.Mesh(new THREE.BoxGeometry(1.4, 5.6, 2.2), steelBridgeMat);
+      stairL.position.set(-13.6, 2.8, 0);
+      const stairR = stairL.clone();
+      stairR.position.x = 13.6;
+      b.add(span, canopy, railF, railB, stairL, stairR);
+      b.position.set(getTrackCenterX(z), 0, z);
+      b.rotation.y = getTrackYaw(z);
+      this.footOverbridgesGroup.add(b);
+    });
+    this.scene.add(this.footOverbridgesGroup);
   }
 
   /** Uttara Diabari Depot & Inspection Shed for Mission 7 Shunting & Free Drive Depot starts */
@@ -2578,12 +2733,19 @@ export class DhakaMetroEngine {
     this.catenaryArms.instanceMatrix.needsUpdate = true;
     this.streetLamps.instanceMatrix.needsUpdate = true;
 
-    // 4. Deterministic Multi-Layer Dhaka Cityscape Buildings & Rooftop Water Tanks
-    const bPalette = [0xe8dcc8, 0xd9d2c5, 0xceb8a5, 0xc9d6d3, 0xbecad4, 0xd4b59e, 0xe4dfd3, 0x99b1a9];
+    // 4. Diverse Dhaka Architectural Skyline (Brick Apartments, Glass Corporate Towers, Commercial Plazas + Signs, Construction Sites + Cranes)
+    const brickPalette = [0xf5ede3, 0xe8d5c4, 0xd8c3b0, 0xe3dfd5, 0xd6b8a2, 0xcfdad6];
+    const glassPalette = [0xffffff, 0xd4eefc, 0xc7f5e8, 0xdce4f7];
+    const commPalette = [0xf7f2e8, 0xe8eff5, 0xf3e5d8];
     const bSpacing = 18;
     const bRowStart = Math.floor((centerZ - 420) / bSpacing);
-    let bIdx = 0;
-    for (let r = 0; r < 45 && bIdx < 180; r++) {
+
+    let brickIdx = 0;
+    let glassIdx = 0;
+    let commIdx = 0;
+    let constIdx = 0;
+
+    for (let r = 0; r < 45; r++) {
       const rowId = bRowStart + r;
       const z = rowId * bSpacing;
       const cx = getTrackCenterX(z);
@@ -2593,43 +2755,139 @@ export class DhakaMetroEngine {
       const nearStation = STATIONS.some((s) => Math.abs(z - (s.distanceM - 48)) < 85);
       for (const side of [-1, 1]) {
         for (const layer of [0, 1]) {
-          if (bIdx >= 180) break;
           const seed = Math.abs(Math.sin(rowId * 12.9898 + side * 78.233 + layer * 41.31) * 43758.5453) % 1;
           const seed2 = Math.abs(Math.sin(rowId * 31.123 + side * 19.7 + layer * 97.1) * 19453.21) % 1;
+          const seed3 = Math.abs(Math.sin(rowId * 67.41 + side * 43.1 + layer * 17.9) * 28913.7) % 1;
 
           const minOffset = nearStation ? 34 : 23;
           const xDist = minOffset + layer * 24 + seed * 14;
           const width = 10 + seed2 * 11;
           const depth = 11 + seed * 9;
-          // Higher skyline towers around Karwan Bazar & Motijheel!
-          const districtBoost = z > 13000 ? 1.55 : z > 8000 ? 1.25 : 0.92;
-          const height = (14 + seed * 28 + layer * 8) * districtBoost;
+          const isCBD = z > 10500;
+          const districtBoost = z > 13500 ? 1.65 : z > 8200 ? 1.28 : 0.94;
 
-          _dummy.position.set(cx + side * xDist, 0, z + (seed2 - 0.5) * 6);
-          _dummy.rotation.set(0, yaw + (seed - 0.5) * 0.08, 0);
-          _dummy.scale.set(width, height, depth);
-          _dummy.updateMatrix();
-          this.buildings.setMatrixAt(bIdx, _dummy.matrix);
+          const wx = cx + side * xDist;
+          const wz = z + (seed2 - 0.5) * 6;
+          const rotY = yaw + (seed - 0.5) * 0.08;
 
-          // Rooftop Dhaka water tank perched on top
-          _dummy.position.set(
-            cx + side * xDist + (seed - 0.5) * 2.5,
-            height,
-            z + (seed2 - 0.5) * 3.5
-          );
-          _dummy.scale.set(0.9 + seed2 * 0.4, 0.9 + seed * 0.35, 0.9 + seed2 * 0.4);
-          _dummy.updateMatrix();
-          this.waterTanks.setMatrixAt(bIdx, _dummy.matrix);
+          // Assign distinct Dhaka architectural archetype deterministically
+          const archetypeRoll = seed3;
+          if (archetypeRoll < 0.09 && constIdx < 20) {
+            // Under-Construction Building + Tower Crane
+            const height = (15 + seed * 24) * districtBoost;
+            _dummy.position.set(wx, 0, wz);
+            _dummy.rotation.set(0, rotY, 0);
+            _dummy.scale.set(width, height, depth);
+            _dummy.updateMatrix();
+            this.constructionTowers.setMatrixAt(constIdx, _dummy.matrix);
 
-          _color.setHex(bPalette[Math.floor(seed * bPalette.length) % bPalette.length]);
-          this.buildings.setColorAt(bIdx, _color);
-          bIdx++;
+            _dummy.position.set(wx + (seed2 - 0.5) * 3, height, wz);
+            _dummy.rotation.set(0, rotY + seed * Math.PI, 0);
+            _dummy.scale.set(1, 1, 1);
+            _dummy.updateMatrix();
+            this.craneMasts.setMatrixAt(constIdx, _dummy.matrix);
+
+            _dummy.position.set(wx + (seed2 - 0.5) * 3, height + 13.5, wz);
+            _dummy.rotation.set(0, rotY + seed * Math.PI + this.simTimeSec * 0.04, 0);
+            _dummy.scale.set(1, 1, 1);
+            _dummy.updateMatrix();
+            this.craneJibs.setMatrixAt(constIdx, _dummy.matrix);
+            constIdx++;
+          } else if ((archetypeRoll < (isCBD ? 0.56 : 0.34)) && glassIdx < 70) {
+            // Modern Reflective Tinted Glass Corporate Tower
+            const height = (22 + seed * 36 + layer * 10) * districtBoost;
+            _dummy.position.set(wx, 0, wz);
+            _dummy.rotation.set(0, rotY, 0);
+            _dummy.scale.set(width * 0.92, height, depth * 0.92);
+            _dummy.updateMatrix();
+            this.glassTowers.setMatrixAt(glassIdx, _dummy.matrix);
+            _color.setHex(glassPalette[Math.floor(seed * glassPalette.length) % glassPalette.length]);
+            this.glassTowers.setColorAt(glassIdx, _color);
+            glassIdx++;
+          } else if (archetypeRoll < 0.72 && layer === 0 && commIdx < 48) {
+            // Roadside Commercial Shopping Complex + Vibrant Dhaka Neon Signboard
+            const height = (11 + seed * 14) * (z > 13000 ? 1.25 : 1.0);
+            _dummy.position.set(wx, 0, wz);
+            _dummy.rotation.set(0, rotY, 0);
+            _dummy.scale.set(width * 1.12, height, depth * 1.06);
+            _dummy.updateMatrix();
+            this.commercialPlazas.setMatrixAt(commIdx, _dummy.matrix);
+            _color.setHex(commPalette[Math.floor(seed2 * commPalette.length) % commPalette.length]);
+            this.commercialPlazas.setColorAt(commIdx, _color);
+
+            // Facing billboard on rooftop facing track
+            _dummy.position.set(wx - side * (width * 0.42), height + 0.1, wz);
+            _dummy.rotation.set(0, rotY + (side > 0 ? -Math.PI / 2 : Math.PI / 2), 0);
+            _dummy.scale.set(depth * 0.86, 3.8, 1);
+            _dummy.updateMatrix();
+            this.rooftopBillboards.setMatrixAt(commIdx, _dummy.matrix);
+            commIdx++;
+          } else if (brickIdx < 100) {
+            // Brick & Concrete Dhaka Residential Apartment + Water Tank + Rooftop Garden Terrace
+            const height = (14 + seed * 24 + layer * 6) * districtBoost;
+            _dummy.position.set(wx, 0, wz);
+            _dummy.rotation.set(0, rotY, 0);
+            _dummy.scale.set(width, height, depth);
+            _dummy.updateMatrix();
+            this.buildings.setMatrixAt(brickIdx, _dummy.matrix);
+
+            _dummy.position.set(wx + (seed - 0.5) * 2.5, height, wz + (seed2 - 0.5) * 3.0);
+            _dummy.rotation.set(0, rotY, 0);
+            _dummy.scale.set(0.9 + seed2 * 0.4, 0.9 + seed * 0.35, 0.9 + seed2 * 0.4);
+            _dummy.updateMatrix();
+            this.waterTanks.setMatrixAt(brickIdx, _dummy.matrix);
+
+            if (seed2 > 0.42) {
+              _dummy.position.set(wx, height, wz);
+              _dummy.rotation.set(0, rotY, 0);
+              _dummy.scale.set(width * 0.72, 1, depth * 0.72);
+            } else {
+              _dummy.position.set(0, -100, 0);
+              _dummy.scale.set(0.01, 0.01, 0.01);
+            }
+            _dummy.updateMatrix();
+            this.rooftopGardens.setMatrixAt(brickIdx, _dummy.matrix);
+
+            _color.setHex(brickPalette[Math.floor(seed * brickPalette.length) % brickPalette.length]);
+            this.buildings.setColorAt(brickIdx, _color);
+            brickIdx++;
+          }
         }
       }
     }
+
+    // Hide unused pool slots cleanly below ground
+    _dummy.position.set(0, -200, 0);
+    _dummy.scale.set(0.01, 0.01, 0.01);
+    _dummy.updateMatrix();
+    for (let i = brickIdx; i < 100; i++) {
+      this.buildings.setMatrixAt(i, _dummy.matrix);
+      this.waterTanks.setMatrixAt(i, _dummy.matrix);
+      this.rooftopGardens.setMatrixAt(i, _dummy.matrix);
+    }
+    for (let i = glassIdx; i < 70; i++) this.glassTowers.setMatrixAt(i, _dummy.matrix);
+    for (let i = commIdx; i < 48; i++) {
+      this.commercialPlazas.setMatrixAt(i, _dummy.matrix);
+      this.rooftopBillboards.setMatrixAt(i, _dummy.matrix);
+    }
+    for (let i = constIdx; i < 20; i++) {
+      this.constructionTowers.setMatrixAt(i, _dummy.matrix);
+      this.craneMasts.setMatrixAt(i, _dummy.matrix);
+      this.craneJibs.setMatrixAt(i, _dummy.matrix);
+    }
+
     this.buildings.instanceMatrix.needsUpdate = true;
     this.waterTanks.instanceMatrix.needsUpdate = true;
+    this.rooftopGardens.instanceMatrix.needsUpdate = true;
+    this.glassTowers.instanceMatrix.needsUpdate = true;
+    this.commercialPlazas.instanceMatrix.needsUpdate = true;
+    this.rooftopBillboards.instanceMatrix.needsUpdate = true;
+    this.constructionTowers.instanceMatrix.needsUpdate = true;
+    this.craneMasts.instanceMatrix.needsUpdate = true;
+    this.craneJibs.instanceMatrix.needsUpdate = true;
     if (this.buildings.instanceColor) this.buildings.instanceColor.needsUpdate = true;
+    if (this.glassTowers.instanceColor) this.glassTowers.instanceColor.needsUpdate = true;
+    if (this.commercialPlazas.instanceColor) this.commercialPlazas.instanceColor.needsUpdate = true;
 
     // 5. Roadside Trees along Dhaka boulevards
     const tSpacing = 15;
@@ -2733,6 +2991,12 @@ export class DhakaMetroEngine {
       car.doorsRight.forEach((d) => {
         d.position.z = (d.userData.closedZ as number) + slide;
       });
+    }
+
+    // Smooth hydraulic Pantograph lift animation on Car 2 roof
+    this.pantographLift = THREE.MathUtils.damp(this.pantographLift, this.pantographUp ? 1 : 0, 8.5, dt);
+    if (this.pantographArm) {
+      this.pantographArm.scale.y = 0.28 + 0.72 * this.pantographLift;
     }
   }
 
@@ -2981,8 +3245,9 @@ export class DhakaMetroEngine {
     this.sparkGroup.position.set(pPosX, VIADUCT_HEIGHT_M + 6.45, pPosZ);
 
     const speedKmh = Math.abs(this.speedMs * 3.6);
-    const triggerChance =
-      (this.weather === 'monsoon' ? 0.35 : 0.08) * (this.notch > 0 ? 1.5 : 0.5) * Math.min(1, speedKmh / 25);
+    const triggerChance = this.pantographUp
+      ? (this.weather === 'monsoon' ? 0.35 : 0.08) * (this.notch > 0 ? 1.5 : 0.5) * Math.min(1, speedKmh / 25)
+      : 0;
     this.rainDropSparkCooldown = Math.max(0, this.rainDropSparkCooldown - dt);
     let activeSparks = 0;
 
@@ -3072,9 +3337,15 @@ export class DhakaMetroEngine {
     if (!leadCarGroup) return;
     leadCarGroup.updateMatrixWorld(true);
 
-    // Gentle speed-based FOV cue (only update projection matrix when actually changed)
+    // Gentle speed-based FOV cue + User Cab FOV preference
     const speedFrac = Math.min(1, Math.abs(this.speedMs * 3.6) / 90);
-    const baseFov = this.cameraMode === 'cabin' ? 74 : this.cameraMode === 'cab' ? 62 : 56;
+    const userCabFov = this.currentSave.settings.cabFov ?? 64;
+    const baseFov =
+      this.cameraMode === 'cabin'
+        ? Math.min(86, userCabFov + 10)
+        : this.cameraMode === 'cab' || this.cameraMode === 'desk'
+          ? userCabFov
+          : Math.max(48, userCabFov - 8);
     const targetFov = baseFov + speedFrac * 3.8;
     const nextFov = THREE.MathUtils.damp(this.camera.fov, targetFov, 4, dt);
     if (Math.abs(nextFov - this.camera.fov) > 0.02) {
@@ -3327,10 +3598,12 @@ export class DhakaMetroEngine {
 
     const rawInput = this.controlMode === 'pro' ? this.notch / 4 : this.casualThrottle;
 
-    // Monsoon Wet-Rail Wheel Slip Simulation (mitigated by Track Sand or easing power)
-    const isWet = this.weather === 'monsoon';
+    // Monsoon Wet-Rail Wheel Slip Simulation (mitigated by Track Sand, Slip Assist setting, or easing power)
+    const isWet = this.weather === 'monsoon' || this.weatherCondition === 'rain';
+    const slipAssist = this.currentSave.settings.slipAssist ?? true;
+    const slipTriggerRate = slipAssist ? 0.22 : 0.48;
     if (isWet && !this.sandActive && !this.doorsOpen && !this.eBrakeActive && rawInput > 0.62 && Math.abs(this.speedMs) > 1.8 && Math.abs(this.speedMs) < 22) {
-      if (!this.wheelSlipActive && Math.random() < dt * 0.45) {
+      if (!this.wheelSlipActive && Math.random() < dt * slipTriggerRate) {
         this.wheelSlipActive = true;
         this.showWarning('WHEEL SLIP! Press SAND or ease throttle notch');
         this.audio.playAtpAlarm(false);
@@ -3339,7 +3612,19 @@ export class DhakaMetroEngine {
       this.wheelSlipActive = false;
     }
 
-    const slipGripFactor = this.wheelSlipActive ? 0.42 : 1.0;
+    const slipGripFactor = this.wheelSlipActive ? (slipAssist ? 0.68 : 0.42) : 1.0;
+
+    // Optional ATP Auto-Protect braking intervention on severe overspeed / red signal approach
+    const limitKmhPre = getSpeedLimitAtZ(this.zMeters);
+    const speedKmhPre = Math.abs(this.speedMs * 3.6);
+    let atpOverrideBrake = 0;
+    if (this.currentSave.settings.atpAutoProtect) {
+      if (this.signalAspect === 'red' && this.signalDistanceM !== null && this.signalDistanceM < 50 && speedKmhPre > 16) {
+        atpOverrideBrake = 0.85;
+      } else if (speedKmhPre > limitKmhPre + 6) {
+        atpOverrideBrake = 0.55;
+      }
+    }
 
     let accelMs2 = 0;
     const dirSign = this.direction === 'FWD' ? 1 : -1;
@@ -3355,6 +3640,12 @@ export class DhakaMetroEngine {
         this.announcedEBrake = true;
         this.audio.announceEBrake();
       }
+    } else if (atpOverrideBrake > 0 && Math.abs(this.speedMs) > 0.2) {
+      this.announcedEBrake = false;
+      accelMs2 = -Math.sign(this.speedMs) * (atpOverrideBrake * 1.45 * brakeScale * wetGrip);
+      if (this.errorBannerTimer <= 0) {
+        this.showWarning('ATP AUTO-PROTECT: Speed Controlled');
+      }
     } else if (this.doorsOpen) {
       this.announcedEBrake = false;
       this.speedMs = 0;
@@ -3363,12 +3654,23 @@ export class DhakaMetroEngine {
       }
     } else if (rawInput > 0) {
       this.announcedEBrake = false;
-      accelMs2 = rawInput * 1.15 * accelScale * wetGrip * slipGripFactor * dirSign;
+      if (!this.pantographUp) {
+        accelMs2 = 0;
+        if (this.errorBannerTimer <= 0) {
+          this.showWarning('Pantograph DOWN — Raise PANTO for 1500V DC traction');
+        }
+      } else {
+        accelMs2 = rawInput * 1.15 * accelScale * wetGrip * slipGripFactor * dirSign;
+        this.energyUsedKwh += Math.abs(accelMs2 * this.speedMs) * 0.0085 * dt;
+      }
     } else if (rawInput < 0) {
       this.announcedEBrake = false;
       const decel = Math.abs(rawInput) * 1.38 * brakeScale * wetGrip;
       if (Math.abs(this.speedMs) > 0.04) {
         accelMs2 = -Math.sign(this.speedMs) * decel;
+        if (this.pantographUp && Math.abs(this.speedMs) > 2.2) {
+          this.energyRegenKwh += Math.abs(accelMs2 * this.speedMs) * 0.0052 * dt;
+        }
       } else {
         this.speedMs = 0;
       }
@@ -3743,6 +4045,13 @@ export class DhakaMetroEngine {
     if (this.disposed || this.contextLost) return;
 
     const now = performance.now();
+    const fpsLimit = this.currentSave.settings.fpsLimit ?? 60;
+    if (fpsLimit === 30 && now - this.lastRenderMs < 31.5) {
+      this.scheduleNextFrame();
+      return;
+    }
+    this.lastRenderMs = now;
+
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
@@ -3783,7 +4092,8 @@ export class DhakaMetroEngine {
     this.updateSparksAndRain(dt);
     this.updateCamera(dt);
 
-    if (this.composer && this.activeQualityTier !== 'balanced' && !this.isSoftwareGl) {
+    const useAaBloom = (this.currentSave.settings.antiAliasing ?? true) && this.activeQualityTier !== 'balanced';
+    if (this.composer && useAaBloom && !this.isSoftwareGl) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -3925,6 +4235,12 @@ export class DhakaMetroEngine {
       stoppingStations: Array.from(this.stoppingStations),
       depotCleared: this.depotCleared,
       cabSwitchNotice: this.cabSwitchNotice,
+      pantographUp: this.pantographUp,
+      energyUsedKwh: Number(this.energyUsedKwh.toFixed(1)),
+      energyRegenKwh: Number(this.energyRegenKwh.toFixed(1)),
+      stationSide: nextSt.side,
+      timeOfDay: this.timeOfDay,
+      weatherCondition: this.weatherCondition,
     };
     this.callbacks.onHudUpdate(snap);
   }
@@ -4058,6 +4374,10 @@ export class DhakaMetroEngine {
     this.sandRemaining = 100;
     this.atpAlarm = 'none';
     this.atpBeepCooldown = 0;
+    this.pantographUp = true;
+    this.pantographLift = 1;
+    this.energyUsedKwh = 0;
+    this.energyRegenKwh = 0;
     this.cabSwitchNotice = null;
     this.cabSwitchNoticeTimer = 0;
 
@@ -4288,23 +4608,208 @@ export class DhakaMetroEngine {
     this.pushHudSnapshot(true);
   }
 
+  public togglePantograph(): void {
+    this.audio.unlock();
+    this.pantographUp = !this.pantographUp;
+    this.audio.playPantographToggle(this.pantographUp);
+    this.showWarning(
+      this.pantographUp
+        ? 'Pantograph RAISED — 1500V DC Traction Active'
+        : 'Pantograph LOWERED — Coast / Brake Only'
+    );
+    this.pushHudSnapshot(true);
+  }
+
+  public previewAnnouncementClip(clipKey: string): void {
+    this.audio.unlock();
+    if (clipKey === 'welcome') {
+      this.audio.announceWelcome(STATIONS[this.endStationIndex] ?? STATIONS[STATIONS.length - 1], this.isExpressMode);
+      return;
+    }
+    if (clipKey === 'door_closing' || clipKey === 'door_close') {
+      this.audio.announceDoorClosing();
+      return;
+    }
+    if (clipKey === 'ebrake') {
+      this.audio.announceEBrake();
+      return;
+    }
+    if (clipKey === 'depot_ready') {
+      this.audio.announceDepotReady();
+      return;
+    }
+    if (clipKey.startsWith('next_')) {
+      const stId = clipKey.slice('next_'.length);
+      const st = STATIONS.find((s) => s.id === stId) ?? STATIONS[0];
+      this.audio.announceStation(st, false, false);
+      return;
+    }
+    if (clipKey.startsWith('arr_') || clipKey.startsWith('arriving_')) {
+      const stId = clipKey.startsWith('arr_') ? clipKey.slice('arr_'.length) : clipKey.slice('arriving_'.length);
+      const st = STATIONS.find((s) => s.id === stId) ?? STATIONS[0];
+      this.audio.announceStation(st, true, st.index === STATIONS.length - 1);
+      return;
+    }
+    const nextSt = STATIONS[this.getNextStationIndex()] ?? STATIONS[0];
+    this.audio.announceStation(nextSt, false, false);
+  }
+
+  public invalidateCustomAudioCache(clipKey?: string): void {
+    this.audio.invalidateCustomAudioCache(clipKey);
+  }
+
+  public applyGraphicsSettings(): void {
+    const s = this.currentSave.settings;
+    const shadowRes = s.shadowResolution ?? '1024';
+    const useShadows = !this.isSoftwareGl && shadowRes !== 'off' && this.activeQualityTier !== 'balanced';
+    this.renderer.shadowMap.enabled = useShadows;
+    if (this.sunLight) {
+      this.sunLight.castShadow = useShadows;
+      if (useShadows && typeof shadowRes === 'number') {
+        if (this.sunLight.shadow.mapSize.x !== shadowRes) {
+          this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
+          if (this.sunLight.shadow.map) {
+            this.sunLight.shadow.map.dispose();
+            this.sunLight.shadow.map = null;
+          }
+        }
+      }
+    }
+
+    const drawDist = s.drawDistance ?? 'far';
+    const targetFar = drawDist === 'short' ? 560 : drawDist === 'medium' ? 820 : 1150;
+    if (Math.abs(this.camera.far - targetFar) > 5) {
+      this.camera.far = targetFar;
+      this.camera.updateProjectionMatrix();
+    }
+
+    const envMult = s.dynamicReflections === false ? 0.08 : 1.2;
+    if (this.bodyMat) this.bodyMat.envMapIntensity = envMult;
+    if (this.glassTowerMat) this.glassTowerMat.envMapIntensity = envMult * 1.15;
+    if (this.windowEmissiveMat) this.windowEmissiveMat.envMapIntensity = envMult;
+    if (this.roadMat) this.roadMat.envMapIntensity = envMult * 0.7;
+
+    if (this.bloomPass) {
+      this.bloomPass.enabled = s.antiAliasing !== false;
+    }
+  }
+
   public applyWeather(preset: WeatherPreset): void {
-    this.weather = preset;
-    const meta = WEATHER_META[preset];
-    this.fog.color.set(meta.fogHex);
-    this.fog.density = meta.fogDensity;
-    (this.skyDome.material as THREE.MeshBasicMaterial).map = this.skyTextures[preset];
-    (this.skyDome.material as THREE.MeshBasicMaterial).needsUpdate = true;
-    const skyEnv = this.envTextures[preset];
+    const mappedTime: TimeOfDayPreset =
+      preset === 'sunset' ? 'sunset' : preset === 'night' ? 'night' : 'morning';
+    const mappedCond: WeatherCondition = preset === 'monsoon' ? 'rain' : 'clear';
+    this.applyEnvironment(mappedTime, mappedCond);
+  }
+
+  public applyEnvironment(timeOfDay: TimeOfDayPreset, weatherCondition: WeatherCondition): void {
+    this.timeOfDay = timeOfDay;
+    this.weatherCondition = weatherCondition;
+
+    const compatPreset: WeatherPreset =
+      weatherCondition === 'rain'
+        ? 'monsoon'
+        : timeOfDay === 'sunset'
+          ? 'sunset'
+          : timeOfDay === 'night'
+            ? 'night'
+            : 'morning';
+    this.weather = compatPreset;
+
+    const skyKey: WeatherPreset =
+      weatherCondition === 'rain'
+        ? 'monsoon'
+        : timeOfDay === 'sunset'
+          ? 'sunset'
+          : timeOfDay === 'night'
+            ? 'night'
+            : 'morning';
+
+    const skyTex = this.skyTextures[skyKey];
+    if (skyTex) {
+      (this.skyDome.material as THREE.MeshBasicMaterial).map = skyTex;
+      (this.skyDome.material as THREE.MeshBasicMaterial).needsUpdate = true;
+    }
+    const skyEnv = this.envTextures[skyKey];
     if (skyEnv) {
       this.scene.environment = skyEnv;
     }
 
-    // Wet monsoon surface sheen vs dry day friction surfaces
-    const isWet = preset === 'monsoon';
+    const isWet = weatherCondition === 'rain';
+    const isFog = weatherCondition === 'fog';
+    const drawScale =
+      this.currentSave.settings.drawDistance === 'short'
+        ? 1.38
+        : this.currentSave.settings.drawDistance === 'medium'
+          ? 1.1
+          : 1.0;
+
+    if (timeOfDay === 'morning') {
+      this.sunLight.color.setHex(0xfff4da);
+      this.sunLight.intensity = isWet ? 1.45 : isFog ? 1.75 : 2.65;
+      this.hemiLight.color.setHex(0xd4ecff);
+      this.hemiLight.groundColor.setHex(0x4b5c49);
+      this.hemiLight.intensity = 0.96;
+      this.rimLight.intensity = 0.55;
+      this.buildingMat.emissiveIntensity = 0.0;
+      this.windowEmissiveMat.emissiveIntensity = 0.14;
+      this.renderer.toneMappingExposure = isWet ? 1.04 : 1.12;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = isWet ? 0.65 : 0.0;
+      this.fog.color.set(isWet ? '#6f818c' : isFog ? '#b8ccd6' : '#a8d1ea');
+      this.fog.density = (isFog ? 0.0052 : isWet ? 0.0036 : 0.0017) * drawScale;
+    } else if (timeOfDay === 'noon') {
+      this.sunLight.color.setHex(0xfffdf5);
+      this.sunLight.intensity = isWet ? 1.65 : isFog ? 1.9 : 2.95;
+      this.hemiLight.color.setHex(0xe5f4ff);
+      this.hemiLight.groundColor.setHex(0x526150);
+      this.hemiLight.intensity = 1.08;
+      this.rimLight.intensity = 0.62;
+      this.buildingMat.emissiveIntensity = 0.0;
+      this.windowEmissiveMat.emissiveIntensity = 0.1;
+      this.renderer.toneMappingExposure = isWet ? 1.08 : 1.18;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = isWet ? 0.55 : 0.0;
+      this.fog.color.set(isWet ? '#788b96' : isFog ? '#c4d6e0' : '#bae0f5');
+      this.fog.density = (isFog ? 0.005 : isWet ? 0.0034 : 0.0014) * drawScale;
+    } else if (timeOfDay === 'sunset') {
+      this.sunLight.color.setHex(0xffb16e);
+      this.sunLight.intensity = isWet ? 1.35 : 2.35;
+      this.hemiLight.color.setHex(0xffb68a);
+      this.hemiLight.groundColor.setHex(0x3a2e38);
+      this.hemiLight.intensity = 0.78;
+      this.rimLight.color.setHex(0x9a77c7);
+      this.rimLight.intensity = 0.65;
+      this.buildingMat.emissiveIntensity = 0.55;
+      this.windowEmissiveMat.emissiveIntensity = 0.62;
+      this.renderer.toneMappingExposure = 1.09;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.95;
+      this.fog.color.set(isFog ? '#c48f78' : '#d6825c');
+      this.fog.density = (isFog ? 0.0054 : isWet ? 0.0038 : 0.0022) * drawScale;
+    } else {
+      // Night
+      this.sunLight.color.setHex(0x7ca2d6);
+      this.sunLight.intensity = 0.52;
+      this.hemiLight.color.setHex(0x28436e);
+      this.hemiLight.groundColor.setHex(0x111722);
+      this.hemiLight.intensity = 0.48;
+      this.rimLight.color.setHex(0x3c6999);
+      this.rimLight.intensity = 0.42;
+      this.buildingMat.emissiveIntensity = 1.3;
+      this.windowEmissiveMat.emissiveIntensity = 1.32;
+      this.renderer.toneMappingExposure = 1.24;
+      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.85;
+      this.fog.color.set(isFog ? '#141e2e' : '#09111e');
+      this.fog.density = (isFog ? 0.0058 : isWet ? 0.0042 : 0.0029) * drawScale;
+    }
+
+    if (this.glassTowerMat) {
+      this.glassTowerMat.emissiveIntensity = timeOfDay === 'night' ? 0.45 : timeOfDay === 'sunset' ? 0.2 : 0.05;
+    }
+    if (this.commercialMat) {
+      this.commercialMat.emissiveIntensity = timeOfDay === 'night' ? 0.85 : timeOfDay === 'sunset' ? 0.42 : 0.12;
+    }
+
     if (this.roadMat) {
-      this.roadMat.roughness = isWet ? 0.22 : 0.78;
-      this.roadMat.metalness = isWet ? 0.24 : 0.04;
+      this.roadMat.roughness = isWet ? 0.2 : 0.78;
+      this.roadMat.metalness = isWet ? 0.26 : 0.04;
     }
     if (this.platMat) {
       this.platMat.roughness = isWet ? 0.2 : 0.46;
@@ -4314,56 +4819,7 @@ export class DhakaMetroEngine {
       this.trackMat.roughness = isWet ? 0.34 : 0.85;
     }
     if (this.bloomPass) {
-      this.bloomPass.strength = preset === 'night' || preset === 'monsoon' ? 0.42 : 0.22;
-    }
-
-    if (preset === 'morning') {
-      this.sunLight.color.setHex(0xfff4da);
-      this.sunLight.intensity = 2.65;
-      this.hemiLight.color.setHex(0xd4ecff);
-      this.hemiLight.groundColor.setHex(0x4b5c49);
-      this.hemiLight.intensity = 0.96;
-      this.rimLight.intensity = 0.55;
-      this.buildingMat.emissiveIntensity = 0.0;
-      this.windowEmissiveMat.emissiveIntensity = 0.14;
-      this.renderer.toneMappingExposure = 1.12;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.0;
-    } else if (preset === 'sunset') {
-      this.sunLight.color.setHex(0xffb16e);
-      this.sunLight.intensity = 2.35;
-      this.hemiLight.color.setHex(0xffb68a);
-      this.hemiLight.groundColor.setHex(0x3a2e38);
-      this.hemiLight.intensity = 0.78;
-      this.rimLight.color.setHex(0x9a77c7);
-      this.rimLight.intensity = 0.65;
-      this.buildingMat.emissiveIntensity = 0.52;
-      this.windowEmissiveMat.emissiveIntensity = 0.62;
-      this.renderer.toneMappingExposure = 1.09;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 0.9;
-    } else if (preset === 'night') {
-      this.sunLight.color.setHex(0x7ca2d6);
-      this.sunLight.intensity = 0.48;
-      this.hemiLight.color.setHex(0x28436e);
-      this.hemiLight.groundColor.setHex(0x111722);
-      this.hemiLight.intensity = 0.46;
-      this.rimLight.color.setHex(0x3c6999);
-      this.rimLight.intensity = 0.4;
-      this.buildingMat.emissiveIntensity = 1.28;
-      this.windowEmissiveMat.emissiveIntensity = 1.32;
-      this.renderer.toneMappingExposure = 1.24;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.85;
-    } else {
-      // Monsoon rain
-      this.sunLight.color.setHex(0xb4cad6);
-      this.sunLight.intensity = 0.98;
-      this.hemiLight.color.setHex(0x5d7685);
-      this.hemiLight.groundColor.setHex(0x273138);
-      this.hemiLight.intensity = 0.72;
-      this.rimLight.intensity = 0.38;
-      this.buildingMat.emissiveIntensity = 0.85;
-      this.windowEmissiveMat.emissiveIntensity = 0.88;
-      this.renderer.toneMappingExposure = 1.06;
-      (this.streetLamps.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.5;
+      this.bloomPass.strength = timeOfDay === 'night' || isWet ? 0.4 : 0.22;
     }
     this.pushHudSnapshot(true);
   }
@@ -4385,11 +4841,18 @@ export class DhakaMetroEngine {
       save.settings.muted,
       save.settings.volume,
       save.settings.announcements,
-      save.settings.announcementLang ?? 'both'
+      save.settings.announcementLang ?? 'both',
+      save.settings.paVoiceStyle ?? 'studio'
     );
     this.applyLivery(getLiveryById(save.equippedLivery));
     if (save.settings.graphicsQuality && save.settings.graphicsQuality !== 'auto') {
       this.applyQualityTier(save.settings.graphicsQuality);
+    }
+    this.applyGraphicsSettings();
+    const nextTod = save.settings.timeOfDay ?? this.timeOfDay;
+    const nextCond = save.settings.weatherCondition ?? this.weatherCondition;
+    if (nextTod !== this.timeOfDay || nextCond !== this.weatherCondition) {
+      this.applyEnvironment(nextTod, nextCond);
     }
   }
 

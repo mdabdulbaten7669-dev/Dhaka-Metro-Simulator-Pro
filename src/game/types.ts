@@ -1,5 +1,17 @@
 export type WeatherPreset = 'morning' | 'sunset' | 'night' | 'monsoon';
 
+export type TimeOfDayPreset = 'morning' | 'noon' | 'sunset' | 'night';
+
+export type WeatherCondition = 'clear' | 'rain' | 'fog';
+
+export type PaVoiceStyle = 'studio' | 'warm_pa' | 'terminal';
+
+export type ShadowResolutionSetting = 'off' | 512 | 1024 | 2048;
+
+export type DrawDistanceSetting = 'short' | 'medium' | 'far';
+
+export type FpsLimitSetting = 30 | 60 | 120;
+
 export type CameraMode = 'cab' | 'desk' | 'cabin' | 'chase' | 'drone' | 'platform' | 'nose';
 
 export type ControlMode = 'pro' | 'casual';
@@ -161,10 +173,24 @@ export interface PlayerSave {
     volume: number;
     announcements: boolean;
     announcementLang: AnnouncementLang;
+    paVoiceStyle: PaVoiceStyle;
     showSpeedGuide: boolean;
     defaultWeather: WeatherPreset;
+    timeOfDay: TimeOfDayPreset;
+    weatherCondition: WeatherCondition;
     graphicsQuality: GraphicsQualitySetting;
+    shadowResolution: ShadowResolutionSetting;
+    drawDistance: DrawDistanceSetting;
+    dynamicReflections: boolean;
+    antiAliasing: boolean;
+    fpsLimit: FpsLimitSetting;
     uiScale: UiScaleSetting;
+    controlScale: number; // 0.8 .. 1.5
+    hudOpacity: number; // 0.45 .. 1.0
+    atpAutoProtect: boolean;
+    slipAssist: boolean;
+    showEnergyMonitor: boolean;
+    cabFov: number; // 52 .. 82
   };
 }
 
@@ -274,4 +300,10 @@ export interface HudSnapshot {
   stoppingStations: number[];
   depotCleared: boolean;
   cabSwitchNotice: string | null;
+  pantographUp: boolean;
+  energyUsedKwh: number;
+  energyRegenKwh: number;
+  stationSide: StationDef['side'];
+  timeOfDay: TimeOfDayPreset;
+  weatherCondition: WeatherCondition;
 }

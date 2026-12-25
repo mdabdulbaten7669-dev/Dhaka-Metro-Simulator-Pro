@@ -31,6 +31,8 @@ import type {
   RunResultSummary,
   ServicePattern,
   StopEvaluation,
+  TimeOfDayPreset,
+  WeatherCondition,
   WeatherPreset,
 } from './game/types';
 
@@ -59,18 +61,22 @@ export default function App() {
     engineRef.current?.syncSave(next);
   }, []);
 
-  // Auto-adapt UI scale seamlessly to any Android phone / tablet / desktop display
+  // Auto-adapt UI scale, cockpit control scale, and HUD opacity seamlessly to any screen / phone
   useEffect(() => {
     const updateUiScale = () => {
+      const root = document.documentElement.style;
+      root.setProperty('--control-scale', String(save.settings.controlScale ?? 1.05));
+      root.setProperty('--hud-opacity', String(save.settings.hudOpacity ?? 0.92));
+
       const pref = save.settings.uiScale ?? 'auto';
       if (typeof pref === 'number') {
-        document.documentElement.style.setProperty('--ui-scale', String(pref));
+        root.setProperty('--ui-scale', String(pref));
         return;
       }
       const vw = window.visualViewport?.width ?? window.innerWidth;
       const vh = window.visualViewport?.height ?? window.innerHeight;
-      const autoScale = Math.min(1.05, Math.max(0.74, Math.min(vw / 940, vh / 440)));
-      document.documentElement.style.setProperty('--ui-scale', autoScale.toFixed(3));
+      const autoScale = Math.min(1.06, Math.max(0.74, Math.min(vw / 940, vh / 440)));
+      root.setProperty('--ui-scale', autoScale.toFixed(3));
     };
 
     updateUiScale();
@@ -82,7 +88,7 @@ export default function App() {
       window.removeEventListener('orientationchange', updateUiScale);
       window.visualViewport?.removeEventListener('resize', updateUiScale);
     };
-  }, [save.settings.uiScale]);
+  }, [save.settings.uiScale, save.settings.controlScale, save.settings.hudOpacity]);
 
   useEffect(() => {
     const el = mountRef.current;
@@ -412,6 +418,11 @@ export default function App() {
           onStartMission={handleStartMission}
           onStartFreeDrive={handleStartFreeDrive}
           onPreviewWeather={(w) => engineRef.current?.applyWeather(w)}
+          onApplyEnvironment={(tod: TimeOfDayPreset, cond: WeatherCondition) =>
+            engineRef.current?.applyEnvironment(tod, cond)
+          }
+          onPreviewClip={(key: string) => engineRef.current?.previewAnnouncementClip(key)}
+          onInvalidateCustomAudio={(key?: string) => engineRef.current?.invalidateCustomAudioCache(key)}
           onBuyUpgrade={handleBuyUpgrade}
           onSelectOrBuyLivery={handleSelectOrBuyLivery}
           onBuyFleetTrain={handleBuyFleetTrain}
@@ -425,6 +436,7 @@ export default function App() {
       ) : (
         <HudOverlay
           hud={hud}
+          save={save}
           walletTaka={save.walletTaka}
           controlMode={save.settings.controlMode}
           muted={save.settings.muted}
@@ -439,6 +451,7 @@ export default function App() {
           onToggleAto={() => engineRef.current?.toggleAto()}
           onSetEBrake={(a: boolean) => engineRef.current?.setEBrake(a)}
           onToggleDoors={() => engineRef.current?.toggleDoors()}
+          onTogglePantograph={() => engineRef.current?.togglePantograph()}
           onEngageSand={() => engineRef.current?.engageSand()}
           onTriggerPa={() => engineRef.current?.triggerManualAnnouncement()}
           onSetHorn={(a: boolean) => engineRef.current?.setHorn(a)}
@@ -450,6 +463,13 @@ export default function App() {
           onToggleWipers={() => engineRef.current?.toggleWipers()}
           onToggleHudHidden={() => setHudHidden((h) => !h)}
           onSelectWeather={(w: WeatherPreset) => engineRef.current?.applyWeather(w)}
+          onApplyEnvironment={(tod: TimeOfDayPreset, cond: WeatherCondition) =>
+            engineRef.current?.applyEnvironment(tod, cond)
+          }
+          onUpdateSettings={handleUpdateSettings}
+          onPreviewClip={(key: string) => engineRef.current?.previewAnnouncementClip(key)}
+          onInvalidateCustomAudio={(key?: string) => engineRef.current?.invalidateCustomAudioCache(key)}
+          onResetSave={handleResetSave}
           onToggleMute={() => handleUpdateSettings({ muted: !save.settings.muted })}
           onPauseToggle={() => engineRef.current?.setPaused(hud.screen === 'playing')}
           onReturnMenu={() => {
