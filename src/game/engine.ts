@@ -19,16 +19,19 @@ import {
   WEATHER_META,
 } from './mrtData';
 import {
+  buildPbrMapsFromImage,
   CabClusterCanvas,
   createArrivalBoardTexture,
   createBuildingFacadeTextures,
   createConcreteTexture,
   createContactShadowTexture,
+  createMrtRouteStripTexture,
   createPillarLabelTexture,
   createRoadTexture,
   createSkyDomeTexture,
   createStationSignTexture,
   createTrackBedTexture,
+  loadImageAsync,
 } from './textures';
 import type {
   AnnouncementItem,
@@ -141,9 +144,11 @@ export class DhakaMetroEngine {
   private rimLight!: THREE.DirectionalLight;
   private fog!: THREE.FogExp2;
   private skyDome!: THREE.Mesh;
-  private skyTextures: Record<WeatherPreset, THREE.CanvasTexture>;
+  private skyTextures: Record<WeatherPreset, THREE.Texture>;
+  private envTextures: Partial<Record<WeatherPreset, THREE.Texture>> = {};
+  private pmremGenerator!: THREE.PMREMGenerator;
 
-  // Shared materials updated by livery/weather
+  // Shared materials updated by livery/weather/high-res PBR textures
   private bodyMat!: THREE.MeshPhysicalMaterial;
   private primaryStripeMat!: THREE.MeshStandardMaterial;
   private accentStripeMat!: THREE.MeshStandardMaterial;
@@ -151,6 +156,14 @@ export class DhakaMetroEngine {
   private cabFrameMat!: THREE.MeshStandardMaterial;
   private windowEmissiveMat!: THREE.MeshStandardMaterial;
   private buildingMat!: THREE.MeshStandardMaterial;
+  private concreteMat!: THREE.MeshStandardMaterial;
+  private roadMat!: THREE.MeshStandardMaterial;
+  private trackMat!: THREE.MeshStandardMaterial;
+  private platMat!: THREE.MeshStandardMaterial;
+  private groundMat!: THREE.MeshStandardMaterial;
+  private coachFloorMat!: THREE.MeshStandardMaterial;
+  private coachLedMat!: THREE.MeshStandardMaterial;
+  private coachPointLight!: THREE.PointLight;
   private headlightBeamMat!: THREE.MeshBasicMaterial;
   private headlightLensMat!: THREE.MeshBasicMaterial;
   private headlightSpot!: THREE.SpotLight;
@@ -222,7 +235,7 @@ export class DhakaMetroEngine {
 
   // Passenger Coach Interior Walkthrough (Car 2)
   private passengerCoachInteriorGroup!: THREE.Group;
-  private coachExtBody!: THREE.Mesh;
+  private coachExtMeshes: THREE.Object3D[] = [];
   private coachStandingPassengers: Array<{ group: THREE.Group; phase: number; baseX: number }> = [];
   private cabinWalkZ = 0; // -7.5 .. +7.5 meters inside coach
 
@@ -351,6 +364,7 @@ export class DhakaMetroEngine {
     this.updateCorridorGeometry(0, true);
     this.updateTrainTransform(0);
     this.pushHudSnapshot(true);
+    void this.loadHighResAssets();
 
     window.addEventListener('resize', this.handleResize);
     const canvas = this.renderer.domElement;
@@ -399,12 +413,12 @@ export class DhakaMetroEngine {
     this.fog = new THREE.FogExp2(0xb6d9ee, 0.0022);
     this.scene.fog = this.fog;
 
-    // Mandatory studio environment map via RoomEnvironment on EVERY device
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    // Mandatory studio environment map via RoomEnvironment on EVERY device (upgraded to real HDR sky reflections once sky images load)
+    this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+    this.pmremGenerator.compileEquirectangularShader();
+    const envTex = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = envTex;
     this.texturesToDispose.push(envTex);
-    pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(62, w / h, 0.25, 1100);
     this.camera.position.set(16, 17, -28);
@@ -457,14 +471,15 @@ export class DhakaMetroEngine {
     this.rimLight.position.set(-60, 40, -50);
     this.scene.add(this.rimLight);
 
-    // Continuous ground plane moving under Dhaka
+    // Continuous ground plane moving under Dhaka (upgraded with real satellite Dhaka texture)
     const groundGeo = new THREE.PlaneGeometry(1600, 1600);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshStandardMaterial({
-      color: 0x3b453c,
+      color: 0x627064,
       roughness: 0.94,
       metalness: 0.0,
     });
+    this.groundMat = groundMat;
     this.groundPlane = new THREE.Mesh(groundGeo, groundMat);
     this.groundPlane.position.y = 0;
     this.groundPlane.receiveShadow = true;
@@ -558,10 +573,11 @@ export class DhakaMetroEngine {
 
     const concreteMat = new THREE.MeshStandardMaterial({
       map: concreteTex,
-      color: 0xc2c8c4,
+      color: 0xc8ceca,
       roughness: 0.88,
       metalness: 0.05,
     });
+    this.concreteMat = concreteMat;
     const parapetMat = new THREE.MeshStandardMaterial({
       color: 0xd0d7d3,
       roughness: 0.75,
@@ -570,8 +586,9 @@ export class DhakaMetroEngine {
     const trackMat = new THREE.MeshStandardMaterial({
       map: trackTex,
       roughness: 0.92,
-      metalness: 0.04,
+      metalness: 0.06,
     });
+    this.trackMat = trackMat;
     const railSteelMat = new THREE.MeshStandardMaterial({
       color: 0xaab2b5,
       metalness: 0.92,
@@ -591,8 +608,9 @@ export class DhakaMetroEngine {
     const roadMat = new THREE.MeshStandardMaterial({
       map: roadTex,
       roughness: 0.88,
-      metalness: 0.02,
+      metalness: 0.04,
     });
+    this.roadMat = roadMat;
     const lampMat = new THREE.MeshStandardMaterial({
       color: 0x3b4447,
       emissive: 0xffd28a,
@@ -861,7 +879,8 @@ export class DhakaMetroEngine {
   }
 
   private buildAllStations(): void {
-    const platMat = new THREE.MeshStandardMaterial({ color: 0xccd2ce, roughness: 0.78 });
+    const platMat = new THREE.MeshStandardMaterial({ color: 0xd6dcd8, roughness: 0.46, metalness: 0.12 });
+    this.platMat = platMat;
     const safetyYellowMat = new THREE.MeshStandardMaterial({ color: 0xe6b800, roughness: 0.55 });
     const roofWhiteMat = new THREE.MeshStandardMaterial({ color: 0xeef3f1, roughness: 0.48, metalness: 0.25 });
     const roofGreenMat = new THREE.MeshStandardMaterial({ color: 0x008c45, roughness: 0.38, metalness: 0.22 });
@@ -1268,7 +1287,6 @@ export class DhakaMetroEngine {
       body.receiveShadow = true;
       car.add(body);
       if (i === 1) {
-        this.coachExtBody = body;
         this.buildPassengerCoachInterior(car);
       }
 
@@ -1324,6 +1342,14 @@ export class DhakaMetroEngine {
         doorsLeft.push(dlR);
         doorsRight.push(drR);
       });
+
+      // Capture ALL Car 2 exterior shell meshes (body, roof, HVAC, green/red bands, solid windows, doors)
+      // so entering Cabin Walkthrough hides EVERY clipping wall cleanly while showing panoramic glass outside!
+      if (i === 1) {
+        this.coachExtMeshes = car.children.filter(
+          (ch) => ch !== this.passengerCoachInteriorGroup && ch.position.y >= 1.15
+        );
+      }
 
       // Accordion rubber gangway connector between cars
       if (i < TRAIN_CAR_COUNT - 1) {
@@ -1549,35 +1575,45 @@ export class DhakaMetroEngine {
     const g = new THREE.Group();
     const len = CAR_LENGTH_M - 0.35;
 
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0x9aa4a6, roughness: 0.72, metalness: 0.08 });
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0xe6ecea, roughness: 0.55, metalness: 0.1 });
-    const ceilingMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f4, roughness: 0.65 });
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0xbac4c6, roughness: 0.56, metalness: 0.06 });
+    this.coachFloorMat = floorMat;
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0xe6ecea, roughness: 0.5, metalness: 0.08 });
+    const ceilingMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f4, roughness: 0.62 });
     const ledMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       emissive: 0xeffcf6,
-      emissiveIntensity: 1.15,
+      emissiveIntensity: 1.2,
       roughness: 0.18,
     });
-    const benchBlueMat = new THREE.MeshStandardMaterial({ color: 0x1d70b8, roughness: 0.42, metalness: 0.12 });
-    const benchGreenMat = new THREE.MeshStandardMaterial({ color: 0x008c45, roughness: 0.4, metalness: 0.12 });
-    const poleMat = new THREE.MeshStandardMaterial({ color: 0xd9e2e5, roughness: 0.22, metalness: 0.92 });
-    const strapMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.55 });
+    this.coachLedMat = ledMat;
+    const benchBlueMat = new THREE.MeshStandardMaterial({ color: 0x1d70b8, roughness: 0.38, metalness: 0.1 });
+    const benchGreenMat = new THREE.MeshStandardMaterial({ color: 0x008c45, roughness: 0.36, metalness: 0.1 });
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0xe2ebee, roughness: 0.16, metalness: 0.94 });
+    const strapMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.52 });
     const winGlassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x9bd2e0,
+      color: 0xaad8e6,
       transparent: true,
-      opacity: 0.18,
-      roughness: 0.06,
-      metalness: 0.2,
+      opacity: 0.12,
+      roughness: 0.05,
+      metalness: 0.25,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
     const yellowLineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+    const routeStripTex = createMrtRouteStripTexture(STATIONS, this.maxAnisotropy);
+    this.texturesToDispose.push(routeStripTex);
     const routeStripMat = new THREE.MeshStandardMaterial({
-      color: 0x0b2e22,
-      emissive: 0x10b981,
-      emissiveIntensity: 0.5,
-      roughness: 0.25,
+      map: routeStripTex,
+      emissiveMap: routeStripTex,
+      emissive: 0xffffff,
+      emissiveIntensity: 0.28,
+      roughness: 0.22,
     });
+    // Interior lighting reacts dynamically to cabinLightsOn toggle!
+    const coachLight = new THREE.PointLight(0xf3fff8, 1.85, 20, 1.2);
+    coachLight.position.set(0, 3.45, 0);
+    g.add(coachLight);
+    this.coachPointLight = coachLight;
     const skinMat = new THREE.MeshStandardMaterial({ color: 0x8c5a3c, roughness: 0.72 });
     const hairMat = new THREE.MeshStandardMaterial({ color: 0x1a1512, roughness: 0.85 });
     const pantMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
@@ -1631,10 +1667,19 @@ export class DhakaMetroEngine {
       const glass = new THREE.Mesh(new THREE.PlaneGeometry(len, 1.05), winGlassMat);
       glass.rotation.y = wx > 0 ? -Math.PI / 2 : Math.PI / 2;
       glass.position.set(wx - Math.sign(wx) * 0.02, 2.76, 0);
-      // Digital route strip above doors
-      const strip = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 1.65), routeStripMat);
-      strip.position.set(wx - Math.sign(wx) * 0.07, 3.45, 0);
-      g.add(lowWall, topWall, glass, strip);
+      // Crisp aluminum vertical window mullions so panoramic view feels like a real metro coach
+      [-5.6, -1.8, 1.8, 5.6].forEach((mz) => {
+        const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.06, 0.12), poleMat);
+        mullion.position.set(wx - Math.sign(wx) * 0.03, 2.76, mz);
+        g.add(mullion);
+      });
+      // Authentic 16-station Dhaka MRT Line-6 LED Route Strip Map above doorways
+      [-4.6, 0, 4.6].forEach((sz) => {
+        const strip = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.34, 1.92), routeStripMat);
+        strip.position.set(wx - Math.sign(wx) * 0.075, 3.45, sz);
+        g.add(strip);
+      });
+      g.add(lowWall, topWall, glass);
     });
 
     // Front & rear gangway bulkheads with glass pass-through window
@@ -2344,13 +2389,19 @@ export class DhakaMetroEngine {
     if (this.wiperExtLeft) this.wiperExtLeft.visible = !showCab;
     if (this.wiperExtRight) this.wiperExtRight.visible = !showCab;
 
-    // Show rich passenger coach interior & hide Car 2 solid outer box during 'cabin' walkthrough
+    // Show rich passenger coach interior & hide ALL Car 2 outer shell meshes during 'cabin' walkthrough
     const showCabin = this.cameraMode === 'cabin' && this.screen !== 'menu';
     if (this.passengerCoachInteriorGroup) {
       this.passengerCoachInteriorGroup.visible = showCabin;
     }
-    if (this.coachExtBody) {
-      this.coachExtBody.visible = !showCabin;
+    for (const ext of this.coachExtMeshes) {
+      ext.visible = !showCabin;
+    }
+    if (this.coachPointLight) {
+      this.coachPointLight.intensity = showCabin && this.cabinLightsOn ? 2.1 : 0.0;
+    }
+    if (this.coachLedMat) {
+      this.coachLedMat.emissiveIntensity = this.cabinLightsOn ? 1.25 : 0.12;
     }
     if (showCabin) {
       const sway = THREE.MathUtils.clamp(this.lastAccelMs2 * 0.045, -0.06, 0.06);
@@ -3529,6 +3580,10 @@ export class DhakaMetroEngine {
     this.fog.density = meta.fogDensity;
     (this.skyDome.material as THREE.MeshBasicMaterial).map = this.skyTextures[preset];
     (this.skyDome.material as THREE.MeshBasicMaterial).needsUpdate = true;
+    const skyEnv = this.envTextures[preset];
+    if (skyEnv) {
+      this.scene.environment = skyEnv;
+    }
 
     if (preset === 'morning') {
       this.sunLight.color.setHex(0xfff4da);
@@ -3624,8 +3679,148 @@ export class DhakaMetroEngine {
     this.scheduleNextFrame();
   };
 
+  /** Asynchronously loads bundled high-res PBR image textures + skyboxes and computes Sobel normals & PMREM reflections. */
+  private async loadHighResAssets(): Promise<void> {
+    const loader = new THREE.TextureLoader();
+    const skyFiles: Record<WeatherPreset, string> = {
+      morning: './textures/sky_morning.jpg',
+      sunset: './textures/sky_sunset.jpg',
+      night: './textures/sky_night.jpg',
+      monsoon: './textures/sky_monsoon.jpg',
+    };
+
+    (Object.keys(skyFiles) as WeatherPreset[]).forEach((preset) => {
+      loader.load(skyFiles[preset], (tex) => {
+        if (this.disposed) {
+          tex.dispose();
+          return;
+        }
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.mapping = THREE.EquirectangularReflectionMapping;
+        tex.anisotropy = this.maxAnisotropy;
+        this.skyTextures[preset] = tex;
+        this.texturesToDispose.push(tex);
+        try {
+          const envRt = this.pmremGenerator.fromEquirectangular(tex);
+          this.envTextures[preset] = envRt.texture;
+          this.texturesToDispose.push(envRt.texture);
+          if (this.weather === preset) {
+            this.scene.environment = envRt.texture;
+          }
+        } catch {
+          // keep RoomEnvironment fallback
+        }
+        if (this.weather === preset) {
+          const mat = this.skyDome.material as THREE.MeshBasicMaterial;
+          mat.map = tex;
+          mat.needsUpdate = true;
+        }
+      });
+    });
+
+    const applySet = async (
+      url: string,
+      opts: Parameters<typeof buildPbrMapsFromImage>[2],
+      onReady: (maps: ReturnType<typeof buildPbrMapsFromImage>) => void
+    ) => {
+      try {
+        const img = await loadImageAsync(url);
+        if (this.disposed) return;
+        const maps = buildPbrMapsFromImage(img, this.maxAnisotropy, opts);
+        this.texturesToDispose.push(maps.map, maps.normalMap, maps.roughnessMap);
+        if (maps.emissiveMap) this.texturesToDispose.push(maps.emissiveMap);
+        onReady(maps);
+      } catch {
+        // Keep procedural fallback textures if an asset fails to decode
+      }
+    };
+
+    void applySet('./textures/tex_concrete.jpg', { repeatX: 1, repeatY: 2, normalStrength: 2.6, roughMin: 0.65, roughMax: 0.96 }, (m) => {
+      this.concreteMat.map = m.map;
+      this.concreteMat.normalMap = m.normalMap;
+      this.concreteMat.normalScale.set(0.85, 0.85);
+      this.concreteMat.roughnessMap = m.roughnessMap;
+      this.concreteMat.needsUpdate = true;
+    });
+
+    void applySet('./textures/tex_asphalt.jpg', { repeatX: 1, repeatY: 6, normalStrength: 2.2, roughMin: 0.58, roughMax: 0.94 }, (m) => {
+      this.roadMat.map = m.map;
+      this.roadMat.normalMap = m.normalMap;
+      this.roadMat.normalScale.set(0.75, 0.75);
+      this.roadMat.roughnessMap = m.roughnessMap;
+      this.roadMat.needsUpdate = true;
+    });
+
+    void applySet('./textures/tex_ballast.jpg', { repeatX: 2, repeatY: 2, rotation: Math.PI / 2, normalStrength: 3.1, roughMin: 0.7, roughMax: 0.98 }, (m) => {
+      this.trackMat.map = m.map;
+      this.trackMat.normalMap = m.normalMap;
+      this.trackMat.normalScale.set(1.1, 1.1);
+      this.trackMat.roughnessMap = m.roughnessMap;
+      this.trackMat.needsUpdate = true;
+    });
+
+    void applySet(
+      './textures/tex_facade.jpg',
+      { repeatX: 1, repeatY: 1, normalStrength: 2.4, roughMin: 0.42, roughMax: 0.9, extractFacadeEmissive: true },
+      (m) => {
+        this.buildingMat.map = m.map;
+        this.buildingMat.normalMap = m.normalMap;
+        this.buildingMat.normalScale.set(0.8, 0.8);
+        this.buildingMat.roughnessMap = m.roughnessMap;
+        if (m.emissiveMap) this.buildingMat.emissiveMap = m.emissiveMap;
+        this.buildingMat.needsUpdate = true;
+      }
+    );
+
+    void applySet('./textures/tex_platform.jpg', { repeatX: 4, repeatY: 18, normalStrength: 1.5, roughMin: 0.25, roughMax: 0.65 }, (m) => {
+      this.platMat.map = m.map;
+      this.platMat.normalMap = m.normalMap;
+      this.platMat.normalScale.set(0.55, 0.55);
+      this.platMat.roughnessMap = m.roughnessMap;
+      this.platMat.needsUpdate = true;
+    });
+
+    void applySet('./textures/tex_steel.jpg', { repeatX: 2, repeatY: 1, normalStrength: 1.6, roughMin: 0.16, roughMax: 0.42 }, (m) => {
+      this.bodyMat.map = m.map;
+      this.bodyMat.normalMap = m.normalMap;
+      this.bodyMat.normalScale.set(0.5, 0.5);
+      this.bodyMat.roughnessMap = m.roughnessMap;
+      this.bodyMat.needsUpdate = true;
+    });
+
+    void applySet('./textures/tex_roof_panel.jpg', { repeatX: 1, repeatY: 3, normalStrength: 2.1, roughMin: 0.35, roughMax: 0.68 }, (m) => {
+      this.roofMat.map = m.map;
+      this.roofMat.normalMap = m.normalMap;
+      this.roofMat.normalScale.set(0.75, 0.75);
+      this.roofMat.roughnessMap = m.roughnessMap;
+      this.roofMat.needsUpdate = true;
+    });
+
+    void applySet('./textures/tex_coach_floor.jpg', { repeatX: 2, repeatY: 8, normalStrength: 1.2, roughMin: 0.35, roughMax: 0.72 }, (m) => {
+      this.coachFloorMat.map = m.map;
+      this.coachFloorMat.normalMap = m.normalMap;
+      this.coachFloorMat.normalScale.set(0.45, 0.45);
+      this.coachFloorMat.roughnessMap = m.roughnessMap;
+      this.coachFloorMat.needsUpdate = true;
+    });
+
+    void applySet('./textures/tex_ground_city.jpg', { repeatX: 14, repeatY: 14, normalStrength: 1.8, roughMin: 0.78, roughMax: 0.98 }, (m) => {
+      this.groundMat.color.setHex(0xc8c8c4);
+      this.groundMat.map = m.map;
+      this.groundMat.normalMap = m.normalMap;
+      this.groundMat.normalScale.set(0.65, 0.65);
+      this.groundMat.roughnessMap = m.roughnessMap;
+      this.groundMat.needsUpdate = true;
+    });
+  }
+
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.screen === 'menu') return;
+    try {
+      this.renderer.domElement.setPointerCapture(e.pointerId);
+    } catch {
+      // safe fallback
+    }
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (this.activePointers.size === 1) {
       this.isDraggingCam = true;
@@ -3659,7 +3854,7 @@ export class DhakaMetroEngine {
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
 
-    const sens = 0.0055;
+    const sens = 0.0062;
     if (this.cameraMode === 'cab' || this.cameraMode === 'desk') {
       this.lookYaw = THREE.MathUtils.clamp(this.lookYaw - dx * sens, -1.9, 1.9);
       this.lookPitch = THREE.MathUtils.clamp(this.lookPitch - dy * sens, -0.58, 0.62);
@@ -3675,6 +3870,11 @@ export class DhakaMetroEngine {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
+    try {
+      this.renderer.domElement.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
     this.activePointers.delete(e.pointerId);
     if (this.activePointers.size < 2) this.lastPinchDist = 0;
     if (this.activePointers.size === 0) this.isDraggingCam = false;
@@ -3702,6 +3902,7 @@ export class DhakaMetroEngine {
 
     this.audio.dispose();
     this.cabCluster?.dispose();
+    this.pmremGenerator?.dispose();
     this.texturesToDispose.forEach((t) => t.dispose());
     this.geometriesToDispose.forEach((g) => g.dispose());
     this.materialsToDispose.forEach((m) => m.dispose());

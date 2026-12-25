@@ -61,11 +61,108 @@ export class MetroAudioEngine {
   private speakQueueTimer: number | null = null;
   private onAnnouncementCallback: ((item: AnnouncementItem | null) => void) | null = null;
 
+  // Bundled offline studio assets (public/audio/pa & public/audio/sfx)
+  private offlinePaFiles = new Set<string>();
+  private offlineManifestLoaded = false;
+  private sfxBuffers = new Map<string, AudioBuffer>();
+  private sfxLoaded = false;
+  private sfxCwrGain: GainNode | null = null;
+  private sfxRainGain: GainNode | null = null;
+  private sfxAmbientGain: GainNode | null = null;
+  private sfxHornGain: GainNode | null = null;
+  private sfxLoopsStarted = false;
+
   constructor() {
     this.initVoices();
+    void this.loadOfflinePaManifest();
     if (this.isNativeAndroid) {
-      this.serverTtsAvailable = false; // Standalone APK uses native Android TextToSpeech directly!
+      this.serverTtsAvailable = false; // Standalone APK uses bundled studio WAVs + native Android TTS fallback
       void this.initNativeVoices();
+    }
+  }
+
+  private async loadOfflinePaManifest(): Promise<void> {
+    if (this.offlineManifestLoaded) return;
+    this.offlineManifestLoaded = true;
+    try {
+      const res = await fetch('./audio/pa/manifest.json');
+      if (!res.ok) return;
+      const list = (await res.json()) as string[];
+      if (Array.isArray(list)) {
+        list.forEach((f) => this.offlinePaFiles.add(f));
+      }
+    } catch {
+      // Ignore if manifest missing
+    }
+  }
+
+  private async preloadSfxBuffers(): Promise<void> {
+    if (this.sfxLoaded || !this.ctx || !this.ambientBusGain || !this.masterGain) return;
+    this.sfxLoaded = true;
+    const files = [
+      'cwr_glide.wav',
+      'monsoon_rain.wav',
+      'dhaka_ambient.wav',
+      'pa_chime.wav',
+      'door_open_chime.wav',
+      'door_close_chime.wav',
+      'brake_hiss.wav',
+      'mrt_horn.wav',
+    ];
+    await Promise.all(
+      files.map(async (f) => {
+        if (!this.ctx) return;
+        try {
+          const res = await fetch(`./audio/sfx/${f}`);
+          if (!res.ok) return;
+          const ab = await res.arrayBuffer();
+          const buf = await this.ctx.decodeAudioData(ab.slice(0));
+          this.sfxBuffers.set(f, buf);
+        } catch {
+          // Keep procedural fallback if decode fails
+        }
+      })
+    );
+    this.startStereoSfxLoops();
+  }
+
+  private startStereoSfxLoops(): void {
+    if (this.sfxLoopsStarted || !this.ctx || !this.ambientBusGain || !this.masterGain) return;
+    this.sfxLoopsStarted = true;
+    const attachLoop = (key: string, dest: AudioNode): GainNode | null => {
+      const buf = this.sfxBuffers.get(key);
+      if (!buf || !this.ctx) return null;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const g = this.ctx.createGain();
+      g.gain.value = 0;
+      src.connect(g);
+      g.connect(dest);
+      src.start();
+      return g;
+    };
+    this.sfxCwrGain = attachLoop('cwr_glide.wav', this.ambientBusGain);
+    this.sfxRainGain = attachLoop('monsoon_rain.wav', this.ambientBusGain);
+    this.sfxAmbientGain = attachLoop('dhaka_ambient.wav', this.ambientBusGain);
+    this.sfxHornGain = attachLoop('mrt_horn.wav', this.masterGain);
+  }
+
+  private playOneShotSfx(key: string, gainLevel: number, toPaBus = false): boolean {
+    if (!this.ctx || !this.masterGain || this.muted || this.ctx.state !== 'running') return false;
+    const buf = this.sfxBuffers.get(key);
+    if (!buf) return false;
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const g = this.ctx.createGain();
+      g.gain.value = gainLevel;
+      src.connect(g);
+      g.connect(toPaBus && this.paInputGain ? this.paInputGain : this.masterGain);
+      src.start();
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -384,6 +481,7 @@ export class MetroAudioEngine {
       this.hornGain = hornGain;
 
       this.initialized = true;
+      void this.preloadSfxBuffers();
     } catch {
       // Audio context unavailable
     }
@@ -480,10 +578,21 @@ export class MetroAudioEngine {
     this.vvvfFilter?.frequency.setTargetAtTime(Math.min(1400, vvvfFreq * 1.65), now, 0.1);
     this.vvvfGain?.gain.setTargetAtTime(vvvfTarget, now, 0.12);
 
-    // 2. Smooth Continuous Welded Rail rolling air-glide
-    const rumbleTarget = absSpeed > 0.5 ? Math.min(0.14, (absSpeed / 90) * 0.12 * cabDamp) : 0;
-    this.rumbleFilter?.frequency.setTargetAtTime(85 + absSpeed * 2.1, now, 0.15);
-    this.rumbleGain?.gain.setTargetAtTime(rumbleTarget, now, 0.15);
+    // 2. Smooth Continuous Welded Rail rolling air-glide (real stereo WAV if loaded, fallback pink noise)
+    const rumbleTarget = absSpeed > 0.5 ? Math.min(0.16, (absSpeed / 90) * 0.14 * cabDamp) : 0;
+    if (this.sfxCwrGain) {
+      this.sfxCwrGain.gain.setTargetAtTime(rumbleTarget * 1.45, now, 0.16);
+      this.rumbleGain?.gain.setTargetAtTime(0, now, 0.16);
+    } else {
+      this.rumbleFilter?.frequency.setTargetAtTime(85 + absSpeed * 2.1, now, 0.15);
+      this.rumbleGain?.gain.setTargetAtTime(rumbleTarget, now, 0.15);
+    }
+
+    // Subtle elevated Dhaka ambient bed when cruising slowly or parked at stations
+    if (this.sfxAmbientGain) {
+      const ambLevel = isRaining ? 0.02 : inInterior ? 0.035 : 0.085;
+      this.sfxAmbientGain.gain.setTargetAtTime(ambLevel, now, 0.25);
+    }
 
     // 3. Occasional very soft low cushioned expansion-joint pulse (NO kot-kot knocking!)
     if (absSpeed > 32 && !this.paDucking) {
@@ -501,16 +610,27 @@ export class MetroAudioEngine {
     }
     this.wasBrakingHard = brakingHard;
 
-    // 5. Monsoon rain ambience
-    const rainTarget = isRaining ? (inInterior ? 0.05 : 0.095) : 0;
-    this.rainFilter?.frequency.setTargetAtTime(inInterior ? 980 : 1650, now, 0.25);
-    this.rainGain?.gain.setTargetAtTime(rainTarget, now, 0.25);
+    // 5. Monsoon rain ambience (real stereo WAV if loaded)
+    const rainTarget = isRaining ? (inInterior ? 0.09 : 0.18) : 0;
+    if (this.sfxRainGain) {
+      this.sfxRainGain.gain.setTargetAtTime(rainTarget, now, 0.25);
+      this.rainGain?.gain.setTargetAtTime(0, now, 0.25);
+    } else {
+      this.rainFilter?.frequency.setTargetAtTime(inInterior ? 980 : 1650, now, 0.25);
+      this.rainGain?.gain.setTargetAtTime(rainTarget * 0.55, now, 0.25);
+    }
   }
 
   public setHorn(active: boolean): void {
     this.unlock();
-    if (!this.hornGain || !this.ctx) return;
+    if (!this.ctx) return;
     const now = this.ctx.currentTime;
+    if (this.sfxHornGain) {
+      this.sfxHornGain.gain.setTargetAtTime(active ? 0.58 : 0, now, active ? 0.025 : 0.09);
+      this.hornGain?.gain.setTargetAtTime(0, now, 0.04);
+      return;
+    }
+    if (!this.hornGain) return;
     this.hornGain.gain.setTargetAtTime(active ? 0.22 : 0, now, active ? 0.025 : 0.08);
     if (active) {
       this.hornOsc1?.frequency.setValueAtTime(311.13, now);
@@ -560,6 +680,9 @@ export class MetroAudioEngine {
 
   public playDoorChime(opening: boolean): void {
     this.unlock();
+    if (this.playOneShotSfx(opening ? 'door_open_chime.wav' : 'door_close_chime.wav', 0.45, false)) {
+      return;
+    }
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
     const notes = opening ? [523.25, 659.25, 783.99] : [783.99, 659.25, 523.25, 523.25];
@@ -581,6 +704,9 @@ export class MetroAudioEngine {
 
   public playPaChime(): void {
     this.unlock();
+    if (this.playOneShotSfx('pa_chime.wav', 0.48, true)) {
+      return;
+    }
     if (!this.ctx || !this.masterGain || this.muted) return;
     const target = this.paInputGain ?? this.masterGain;
     const now = this.ctx.currentTime;
@@ -643,6 +769,9 @@ export class MetroAudioEngine {
   }
 
   public playBrakeHiss(intensity = 0.28): void {
+    if (this.playOneShotSfx('brake_hiss.wav', Math.min(0.65, intensity * 1.15), false)) {
+      return;
+    }
     if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer || this.muted) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
@@ -791,11 +920,31 @@ export class MetroAudioEngine {
     }
   }
 
+  private async fetchOfflinePaBuffer(fileKey?: string): Promise<AudioBuffer | null> {
+    if (!fileKey || !this.ctx) return null;
+    if (this.offlineManifestLoaded && !this.offlinePaFiles.has(fileKey)) return null;
+    const cacheKey = `offline:${fileKey}`;
+    const existing = this.paBufferCache.get(cacheKey);
+    if (existing) return existing;
+    try {
+      const res = await fetch(`./audio/pa/${fileKey}`);
+      if (!res.ok) return null;
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength < 1024) return null;
+      const decoded = await this.ctx.decodeAudioData(ab.slice(0));
+      this.paBufferCache.set(cacheKey, decoded);
+      return decoded;
+    } catch {
+      return null;
+    }
+  }
+
   public triggerAnnouncement(
     kind: AnnouncementItem['kind'],
     textBn: string,
     textEn: string,
-    minBannerMs = 9500
+    minBannerMs = 9500,
+    stationId?: string
   ): void {
     const seq = ++this.announcementSeq;
     const item: AnnouncementItem = {
@@ -820,40 +969,24 @@ export class MetroAudioEngine {
     this.setDucking(true);
     this.playPaChime();
 
-    const queue: Array<{ text: string; lang: 'bn' | 'en' }> = [];
+    const fileFor = (lang: 'bn' | 'en'): string | undefined => {
+      if (kind === 'welcome') return `welcome_${lang}.wav`;
+      if (kind === 'door_closing') return `door_closing_${lang}.wav`;
+      if (kind === 'ebrake') return `ebrake_${lang}.wav`;
+      if (stationId && kind === 'next_station') return `next_${stationId}_${lang}.wav`;
+      if (stationId && kind === 'arriving') return `arr_${stationId}_${lang}.wav`;
+      return undefined;
+    };
+
+    const queue: Array<{ text: string; lang: 'bn' | 'en'; offlineFile?: string }> = [];
     if (this.announcementLang === 'both' || this.announcementLang === 'bn') {
-      queue.push({ text: textBn, lang: 'bn' });
+      queue.push({ text: textBn, lang: 'bn', offlineFile: fileFor('bn') });
     }
     if (this.announcementLang === 'both' || this.announcementLang === 'en') {
-      queue.push({ text: textEn, lang: 'en' });
+      queue.push({ text: textEn, lang: 'en', offlineFile: fileFor('en') });
     }
 
-    // Native Android APK path — real device TextToSpeech engine, zero server needed!
-    if (this.isNativeAndroid) {
-      const runNative = async (idx: number) => {
-        if (seq !== this.announcementSeq || this.muted || !this.announcementsEnabled || idx >= queue.length) {
-          this.setDucking(false);
-          return;
-        }
-        const entry = queue[idx];
-        const ok = await this.speakNativeAndroid(entry.text, entry.lang);
-        if (!ok && seq === this.announcementSeq) {
-          this.speakFallbackFemale(entry.text, entry.lang, () => {
-            this.speakQueueTimer = window.setTimeout(() => void runNative(idx + 1), 320);
-          });
-          return;
-        }
-        if (seq === this.announcementSeq) {
-          this.speakQueueTimer = window.setTimeout(() => void runNative(idx + 1), 320);
-        }
-      };
-      this.speakQueueTimer = window.setTimeout(() => void runNative(0), 620);
-      return;
-    }
-
-    // Web path — studio female Bangla (Kore) & English (Zephyr) via /api/announce
-    const prefetches = queue.map((q) => this.fetchPaAudioBuffer(q.text, q.lang, kind));
-
+    // Play bundled offline studio WAV first (works 100% offline in Android APK!), then server TTS / native TTS fallback
     const playStep = async (idx: number) => {
       if (seq !== this.announcementSeq || this.muted || !this.announcementsEnabled) {
         this.setDucking(false);
@@ -871,43 +1004,63 @@ export class MetroAudioEngine {
       }
 
       const entry = queue[idx];
-      const buffer = await prefetches[idx];
-
-      if (seq !== this.announcementSeq || this.muted || !this.announcementsEnabled) {
-        this.setDucking(false);
-        return;
-      }
-
       const advanceNext = () => {
         this.activePaSource = null;
         this.speakQueueTimer = window.setTimeout(() => {
           void playStep(idx + 1);
-        }, 380);
+        }, 360);
       };
 
-      if (buffer && this.ctx && this.paInputGain) {
+      // 1) Bundled studio female WAV (public/audio/pa/*.wav) — works offline on Android APK & Web!
+      const offlineBuf = await this.fetchOfflinePaBuffer(entry.offlineFile);
+      if (offlineBuf && this.ctx && this.paInputGain && seq === this.announcementSeq) {
         try {
-          if (this.ctx.state === 'suspended') {
-            await this.ctx.resume();
-          }
+          if (this.ctx.state === 'suspended') await this.ctx.resume();
           const src = this.ctx.createBufferSource();
-          src.buffer = buffer;
+          src.buffer = offlineBuf;
           src.connect(this.paInputGain);
           src.onended = advanceNext;
           this.activePaSource = src;
           src.start(0);
           return;
         } catch {
-          // Fall through to female SpeechSynthesis
+          // continue fallback
         }
       }
 
+      // 2) Server Gemini TTS (Web only)
+      const serverBuf = await this.fetchPaAudioBuffer(entry.text, entry.lang, kind);
+      if (serverBuf && this.ctx && this.paInputGain && seq === this.announcementSeq) {
+        try {
+          if (this.ctx.state === 'suspended') await this.ctx.resume();
+          const src = this.ctx.createBufferSource();
+          src.buffer = serverBuf;
+          src.connect(this.paInputGain);
+          src.onended = advanceNext;
+          this.activePaSource = src;
+          src.start(0);
+          return;
+        } catch {
+          // continue fallback
+        }
+      }
+
+      // 3) Native Android TTS (offline APK fallback for remaining stations)
+      if (this.isNativeAndroid && seq === this.announcementSeq) {
+        const ok = await this.speakNativeAndroid(entry.text, entry.lang);
+        if (ok) {
+          advanceNext();
+          return;
+        }
+      }
+
+      // 4) Browser Web SpeechSynthesis female fallback
       this.speakFallbackFemale(entry.text, entry.lang, advanceNext);
     };
 
     this.speakQueueTimer = window.setTimeout(() => {
       void playStep(0);
-    }, 680);
+    }, 640);
   }
 
   public announceWelcome(destination: StationDef): void {
@@ -944,14 +1097,16 @@ export class MetroAudioEngine {
         'arriving',
         `আমরা এখন ${station.nameBn} স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে। নামার সময় ট্রেন ও প্ল্যাটফর্মের মধ্যকার ফাঁকা স্থান সম্পর্কে সতর্ক থাকুন।`,
         `Now arriving at ${station.nameEn} station. Doors will open on the right. Please mind the gap between the train and the platform.`,
-        12000
+        12000,
+        station.id
       );
     } else {
       this.triggerAnnouncement(
         'next_station',
         `পরবর্তী স্টেশন, ${station.nameBn}। দরজা ডান দিকে খুলবে।`,
         `The next station is ${station.nameEn}. Doors will open on the right.`,
-        9200
+        9200,
+        station.id
       );
     }
   }

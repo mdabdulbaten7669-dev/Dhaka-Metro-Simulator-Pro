@@ -429,3 +429,224 @@ export function createPillarLabelTexture(label: string, anisotropy: number): THR
   ctx.fillText(label, 64, 34);
   return finalizeTexture(c, anisotropy, true);
 }
+
+/** Authentic 16-station Dhaka MRT Line-6 overhead LED route map for coach interior. */
+export function createMrtRouteStripTexture(
+  stations: StationDef[],
+  anisotropy: number
+): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(1024, 192);
+  ctx.fillStyle = '#f6faf8';
+  ctx.fillRect(0, 0, 1024, 192);
+
+  // MRT Line-6 header bar
+  ctx.fillStyle = '#008c45';
+  ctx.fillRect(0, 0, 1024, 36);
+  ctx.fillStyle = '#d62828';
+  ctx.fillRect(0, 180, 1024, 12);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 20px "Oxanium", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('DHAKA MRT LINE-6  •  UTTARA NORTH ⇄ MOTIJHEEL', 20, 19);
+
+  ctx.textAlign = 'right';
+  ctx.font = '600 18px "Noto Sans Bengali", sans-serif';
+  ctx.fillText('এমআরটি লাইন-৬', 1004, 19);
+
+  // Route track line
+  const left = 44;
+  const right = 980;
+  const lineY = 92;
+  ctx.strokeStyle = '#008c45';
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.moveTo(left, lineY);
+  ctx.lineTo(right, lineY);
+  ctx.stroke();
+
+  const count = stations.length;
+  stations.forEach((st, i) => {
+    const x = left + (i / Math.max(1, count - 1)) * (right - left);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(x, lineY, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = i === 0 || i === count - 1 ? '#d62828' : '#008c45';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Alternate crisp labels above/below so zero crowding
+    ctx.save();
+    ctx.translate(x, i % 2 === 0 ? lineY + 26 : lineY - 22);
+    ctx.fillStyle = '#0b291d';
+    ctx.font = '700 11px "Oxanium", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(st.code, 0, 0);
+    ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
+    ctx.fillStyle = '#1f4d3a';
+    const shortName = st.nameEn.replace('Bangladesh ', 'B. ').replace('Dhaka University', 'DU');
+    ctx.fillText(shortName.slice(0, 12), 0, i % 2 === 0 ? 12 : -11);
+    ctx.restore();
+  });
+
+  // Footer legend
+  ctx.fillStyle = '#475569';
+  ctx.font = '600 13px "Plus Jakarta Sans", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('20.1 km Elevated Corridor  •  16 Stations  •  Tap Rapid Pass / MRT Pass at Exit Gates', 512, 160);
+
+  return finalizeTexture(c, anisotropy, true);
+}
+
+/** Generate tangent-space Sobel normalMap + roughnessMap from a loaded albedo image. */
+export function buildPbrMapsFromImage(
+  img: HTMLImageElement,
+  anisotropy: number,
+  options: {
+    normalStrength?: number;
+    repeatX?: number;
+    repeatY?: number;
+    rotation?: number;
+    roughMin?: number;
+    roughMax?: number;
+    extractFacadeEmissive?: boolean;
+  } = {}
+): {
+  map: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+  emissiveMap?: THREE.CanvasTexture;
+} {
+  const size = 512;
+  const repeatX = options.repeatX ?? 1;
+  const repeatY = options.repeatY ?? 1;
+  const rotation = options.rotation ?? 0;
+  const strength = options.normalStrength ?? 2.2;
+  const roughMin = options.roughMin ?? 0.35;
+  const roughMax = options.roughMax ?? 0.88;
+
+  const [cColor, ctxColor] = makeCanvas(size, size);
+  ctxColor.drawImage(img, 0, 0, size, size);
+  const srcData = ctxColor.getImageData(0, 0, size, size).data;
+
+  const gray = new Float32Array(size * size);
+  for (let i = 0; i < size * size; i++) {
+    const o = i * 4;
+    gray[i] = (0.299 * srcData[o] + 0.587 * srcData[o + 1] + 0.114 * srcData[o + 2]) / 255;
+  }
+
+  // Sobel normal + roughness + optional facade night windows emissive
+  const [cNorm, ctxNorm] = makeCanvas(size, size);
+  const normImg = ctxNorm.createImageData(size, size);
+  const [cRough, ctxRough] = makeCanvas(size, size);
+  const roughImg = ctxRough.createImageData(size, size);
+
+  let cEm: HTMLCanvasElement | undefined;
+  let emImg: ImageData | undefined;
+  let ctxEm: CanvasRenderingContext2D | undefined;
+  if (options.extractFacadeEmissive) {
+    [cEm, ctxEm] = makeCanvas(size, size);
+    emImg = ctxEm.createImageData(size, size);
+  }
+
+  const sampleG = (x: number, y: number): number => {
+    const wx = (x + size) % size;
+    const wy = (y + size) % size;
+    return gray[wy * size + wx];
+  };
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const idx = (y * size + x) * 4;
+      // 3x3 Sobel gradients
+      const tl = sampleG(x - 1, y - 1);
+      const t = sampleG(x, y - 1);
+      const tr = sampleG(x + 1, y - 1);
+      const l = sampleG(x - 1, y);
+      const r = sampleG(x + 1, y);
+      const bl = sampleG(x - 1, y + 1);
+      const b = sampleG(x, y + 1);
+      const br = sampleG(x + 1, y + 1);
+
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const dz = 1.0;
+      const invLen = 1 / Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+      normImg.data[idx] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
+      normImg.data[idx + 1] = Math.round((-dy * invLen * 0.5 + 0.5) * 255);
+      normImg.data[idx + 2] = Math.round((dz * invLen * 0.5 + 0.5) * 255);
+      normImg.data[idx + 3] = 255;
+
+      const gVal = gray[y * size + x];
+      const roughByte = Math.round((roughMin + (1 - gVal) * (roughMax - roughMin)) * 255);
+      roughImg.data[idx] = roughByte;
+      roughImg.data[idx + 1] = roughByte;
+      roughImg.data[idx + 2] = roughByte;
+      roughImg.data[idx + 3] = 255;
+
+      if (emImg) {
+        const rr = srcData[idx];
+        const gg = srcData[idx + 1];
+        const bb = srcData[idx + 2];
+        // Detect recessed dark blue-grey glass window panes in Dhaka facade image
+        const isGlass = rr < 92 && gg < 106 && bb < 126 && bb >= rr - 4;
+        if (isGlass) {
+          // Deterministic apartment cell lighting so whole rooms glow warmly/coolly at night
+          const cellX = Math.floor(x / 64);
+          const cellY = Math.floor(y / 64);
+          const hash = ((cellX * 73 + cellY * 139) % 17) / 17;
+          if (hash > 0.38) {
+            const warm = hash > 0.65;
+            emImg.data[idx] = warm ? 255 : 165;
+            emImg.data[idx + 1] = warm ? 206 : 212;
+            emImg.data[idx + 2] = warm ? 132 : 242;
+            emImg.data[idx + 3] = 255;
+          } else {
+            emImg.data[idx + 3] = 255;
+          }
+        } else {
+          emImg.data[idx + 3] = 255;
+        }
+      }
+    }
+  }
+
+  ctxNorm.putImageData(normImg, 0, 0);
+  ctxRough.putImageData(roughImg, 0, 0);
+  if (ctxEm && emImg) ctxEm.putImageData(emImg, 0, 0);
+
+  const setup = (tex: THREE.CanvasTexture, isColor: boolean): THREE.CanvasTexture => {
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.anisotropy = anisotropy;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+    if (rotation !== 0) {
+      tex.center.set(0.5, 0.5);
+      tex.rotation = rotation;
+    }
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  return {
+    map: setup(new THREE.CanvasTexture(cColor), true),
+    normalMap: setup(new THREE.CanvasTexture(cNorm), false),
+    roughnessMap: setup(new THREE.CanvasTexture(cRough), false),
+    emissiveMap: cEm ? setup(new THREE.CanvasTexture(cEm), true) : undefined,
+  };
+}
+
+export function loadImageAsync(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(e);
+    img.src = url;
+  });
+}

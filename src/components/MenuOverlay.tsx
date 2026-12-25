@@ -231,7 +231,18 @@ export function MenuOverlay({
           {tab === 'home' && (
             <div className="flex flex-col justify-between h-full gap-4 max-w-3xl">
               {/* Hero Quick Drive Card */}
-              <div className="p-5 sm:p-6 rounded-xl bg-[#061813]/88 border border-emerald-500/30">
+              <div className="relative overflow-hidden p-5 sm:p-6 rounded-xl bg-[#061813]/90 border border-emerald-500/35">
+                <img
+                  src="./textures/hero_dhaka.jpg"
+                  alt=""
+                  aria-hidden="true"
+                  className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover opacity-35"
+                />
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#051410]/95 via-[#061813]/82 to-[#061813]/45"
+                />
+                <div className="relative z-10">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-300 font-medium mb-2">
                   <span>Mission {nextMission.number}</span>
                   <span aria-hidden="true">·</span>
@@ -267,6 +278,7 @@ export function MenuOverlay({
                   >
                     Full 20.1 km Free Drive
                   </button>
+                </div>
                 </div>
               </div>
 
