@@ -259,6 +259,64 @@ export function createArrivalBoardTexture(station: StationDef, anisotropy: numbe
   return finalizeTexture(c, anisotropy, true);
 }
 
+export function createStopTargetSignTexture(anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 256);
+  ctx.fillStyle = '#071411';
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Outer amber + emerald safety bezel
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(8, 8, 496, 240);
+  ctx.strokeStyle = '#10b981';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(18, 18, 476, 220);
+
+  // Red-emerald top pill
+  ctx.fillStyle = '#d62828';
+  ctx.fillRect(30, 30, 148, 46);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 26px "Oxanium", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('6-CAR', 104, 62);
+
+  ctx.fillStyle = '#fbbf24';
+  ctx.font = '800 58px "Oxanium", sans-serif';
+  ctx.fillText('STOP', 300, 82);
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '700 46px "Noto Sans Bengali", sans-serif';
+  ctx.fillText('এখানে থামুন', 256, 154);
+
+  // Glowing alignment arrows bar
+  ctx.fillStyle = '#10b981';
+  ctx.font = '800 32px "JetBrains Mono", monospace';
+  ctx.fillText('▼   ALIGN NOSE HERE   ▼', 256, 214);
+
+  return finalizeTexture(c, anisotropy, true);
+}
+
+export function createStopDistanceMarkerTexture(meters: number, anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(128, 128);
+  ctx.fillStyle = '#081b16';
+  ctx.fillRect(0, 0, 128, 128);
+
+  ctx.strokeStyle = meters <= 5 ? '#fbbf24' : '#34d399';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(6, 6, 116, 116);
+
+  ctx.fillStyle = meters <= 5 ? '#fde047' : '#ffffff';
+  ctx.font = '800 48px "Oxanium", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${meters}m`, 64, 72);
+
+  ctx.fillStyle = '#34d399';
+  ctx.font = '700 18px "JetBrains Mono", monospace';
+  ctx.fillText('TO STOP', 64, 104);
+
+  return finalizeTexture(c, anisotropy, true);
+}
+
 export function createContactShadowTexture(anisotropy: number): THREE.CanvasTexture {
   const [c, ctx] = makeCanvas(256, 256);
   const grad = ctx.createRadialGradient(128, 128, 12, 128, 128, 120);

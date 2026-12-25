@@ -37,6 +37,8 @@ import {
   createRoadTexture,
   createSkyDomeTexture,
   createStationSignTexture,
+  createStopDistanceMarkerTexture,
+  createStopTargetSignTexture,
   createTrackBedTexture,
   createWindshieldRainTexture,
   loadImageAsync,
@@ -93,6 +95,8 @@ interface StationRuntime {
   boardMaterial: THREE.MeshStandardMaterial;
   canopyLightMat: THREE.MeshStandardMaterial;
   stopMarkerMat: THREE.MeshBasicMaterial;
+  stopBeaconMat: THREE.MeshStandardMaterial;
+  stopApproachMat: THREE.MeshStandardMaterial;
 }
 
 interface TrainCarRuntime {
@@ -253,6 +257,7 @@ export class DhakaMetroEngine {
   private rainPositions!: Float32Array;
   private headlightCones: THREE.Mesh[] = [];
   private groundPlane!: THREE.Mesh;
+  private stopZonePointLight!: THREE.PointLight;
 
   // Oncoming opposite-bound MRT Line-6 train & live 3-aspect track signals (with dynamic red holds)
   private oncomingCars: THREE.Group[] = [];
@@ -1070,6 +1075,46 @@ export class DhakaMetroEngine {
     const skinMat = new THREE.MeshStandardMaterial({ color: 0x8c5a3c, roughness: 0.75 });
     const pantMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
 
+    // Shared crisp bilingual STOP target textures & approach distance markers across all 16 stations
+    const stopTargetSignTex = createStopTargetSignTexture(this.maxAnisotropy);
+    const dist30Tex = createStopDistanceMarkerTexture(30, this.maxAnisotropy);
+    const dist15Tex = createStopDistanceMarkerTexture(15, this.maxAnisotropy);
+    const dist5Tex = createStopDistanceMarkerTexture(5, this.maxAnisotropy);
+    this.texturesToDispose.push(stopTargetSignTex, dist30Tex, dist15Tex, dist5Tex);
+
+    const stopSignBoardMat = new THREE.MeshStandardMaterial({
+      map: stopTargetSignTex,
+      emissiveMap: stopTargetSignTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 0.95,
+      roughness: 0.25,
+    });
+    const dist30Mat = new THREE.MeshStandardMaterial({
+      map: dist30Tex,
+      emissiveMap: dist30Tex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 0.85,
+      roughness: 0.3,
+    });
+    const dist15Mat = new THREE.MeshStandardMaterial({
+      map: dist15Tex,
+      emissiveMap: dist15Tex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 0.9,
+      roughness: 0.3,
+    });
+    const dist5Mat = new THREE.MeshStandardMaterial({
+      map: dist5Tex,
+      emissiveMap: dist5Tex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 1.05,
+      roughness: 0.3,
+    });
+
+    // Shared single dynamic PointLight positioned at the active approaching station stop line (zero multi-light overhead)
+    this.stopZonePointLight = new THREE.PointLight(0xfbbf24, 0, 22, 1.5);
+    this.scene.add(this.stopZonePointLight);
+
     this.materialsToDispose.push(
       platMat,
       safetyYellowMat,
@@ -1079,10 +1124,19 @@ export class DhakaMetroEngine {
       psdFrameMat,
       psdGlassMat,
       skinMat,
-      pantMat
+      pantMat,
+      stopSignBoardMat,
+      dist30Mat,
+      dist15Mat,
+      dist5Mat
     );
 
     const platLen = 148;
+    const approachStripGeo = new THREE.BoxGeometry(0.16, 0.05, 1.8);
+    const distBoardGeo = new THREE.BoxGeometry(0.55, 0.55, 0.08);
+    const postGeo = new THREE.CylinderGeometry(0.05, 0.06, 1.55, 8);
+    this.geometriesToDispose.push(approachStripGeo, distBoardGeo, postGeo);
+
     for (const def of STATIONS) {
       const group = new THREE.Group();
       const centerZ = def.distanceM - 48; // Stop marker aligns lead nose right at front of station
@@ -1192,14 +1246,69 @@ export class DhakaMetroEngine {
       arrBoardBack.position.set(TRACK_GAUGE_OFFSET_X, canopyY - 1.2, -32);
       group.add(arrBoard, arrBoardBack);
 
-      // Glowing Stop Target marker right at nose position (local z = +48)
-      const stopMarkerMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
-      this.materialsToDispose.push(stopMarkerMat);
-      const stopBeam = new THREE.Mesh(new THREE.BoxGeometry(0.28, 3.2, 0.28), stopMarkerMat);
-      stopBeam.position.set(4.6, platY + 2.2, 48);
-      const stopSign = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.75, 0.16), stopMarkerMat);
-      stopSign.position.set(4.6, platY + 3.6, 48);
-      group.add(stopBeam, stopSign);
+      // Glowing Precision Stop Zone Marking & Lighting at exact nose alignment (local z = +48)
+      const stopMarkerMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+      const stopBeaconMat = new THREE.MeshStandardMaterial({
+        color: 0xfbbf24,
+        emissive: 0xf59e0b,
+        emissiveIntensity: 1.65,
+        roughness: 0.18,
+      });
+      const stopApproachMat = new THREE.MeshStandardMaterial({
+        color: 0x34d399,
+        emissive: 0x10b981,
+        emissiveIntensity: 0.95,
+        roughness: 0.2,
+      });
+      this.materialsToDispose.push(stopMarkerMat, stopBeaconMat, stopApproachMat);
+
+      // 1) Trackbed glowing alignment bar + ±1.5m precision bracket rails cleanly between/beside the rails
+      const trackStopBar = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.06, 0.46), stopBeaconMat);
+      trackStopBar.position.set(TRACK_GAUGE_OFFSET_X, VIADUCT_HEIGHT_M + 0.15, 48);
+      const trackWingL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.05, 3.0), stopApproachMat);
+      trackWingL.position.set(TRACK_GAUGE_OFFSET_X - 0.98, VIADUCT_HEIGHT_M + 0.18, 48);
+      const trackWingR = trackWingL.clone();
+      trackWingR.position.x = TRACK_GAUGE_OFFSET_X + 0.98;
+      group.add(trackStopBar, trackWingL, trackWingR);
+
+      // 2) Dual Illuminated Platform-Edge Stop Towers (Right + Left edges) with crisp Bangla/English STOP board
+      for (const sideX of [4.52, -4.52]) {
+        const stanchion = new THREE.Mesh(new THREE.BoxGeometry(0.16, 3.4, 0.16), psdFrameMat);
+        stanchion.position.set(sideX, platY + 2.45, 48);
+        const ledStrip = new THREE.Mesh(new THREE.BoxGeometry(0.2, 3.25, 0.2), stopBeaconMat);
+        ledStrip.position.set(sideX - Math.sign(sideX) * 0.04, platY + 2.45, 47.92);
+        const stopBoard = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.72, 0.14), stopSignBoardMat);
+        stopBoard.position.set(sideX - Math.sign(sideX) * 0.18, platY + 3.65, 48);
+        group.add(stanchion, ledStrip, stopBoard);
+      }
+
+      // 3) Overhead Illuminated Stop Target Gantry cleanly above catenary wire at z = 48
+      const overheadBar = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.14, 0.24), stopBeaconMat);
+      overheadBar.position.set(TRACK_GAUGE_OFFSET_X, canopyY - 0.72, 48);
+      const overheadStopSign = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.88, 0.16), stopSignBoardMat);
+      overheadStopSign.position.set(TRACK_GAUGE_OFFSET_X, canopyY - 1.24, 48);
+      group.add(overheadBar, overheadStopSign);
+
+      // 4) Platform-Edge Approach Runway LED Guide + 30m / 15m / 5m countdown boards
+      for (let rz = 12; rz <= 44; rz += 4) {
+        const dotL = new THREE.Mesh(approachStripGeo, stopApproachMat);
+        dotL.position.set(-4.35, platY + 0.81, rz);
+        const dotR = dotL.clone();
+        dotR.position.x = 4.35;
+        group.add(dotL, dotR);
+      }
+      const distMarkers: Array<{ z: number; mat: THREE.MeshStandardMaterial }> = [
+        { z: 18, mat: dist30Mat },
+        { z: 33, mat: dist15Mat },
+        { z: 43, mat: dist5Mat },
+      ];
+      for (const dm of distMarkers) {
+        const post = new THREE.Mesh(postGeo, psdFrameMat);
+        post.position.set(4.52, platY + 1.5, dm.z);
+        const sign = new THREE.Mesh(distBoardGeo, dm.mat);
+        sign.position.set(4.42, platY + 2.22, dm.z);
+        group.add(post, sign);
+      }
 
       // Platform Screen Doors (PSDs) along right-bound train side (x = +4.1)
       const psdDoorsLeft: THREE.Mesh[] = [];
@@ -1369,6 +1478,8 @@ export class DhakaMetroEngine {
         boardMaterial,
         canopyLightMat,
         stopMarkerMat,
+        stopBeaconMat,
+        stopApproachMat,
       });
     }
   }
@@ -2644,9 +2755,79 @@ export class DhakaMetroEngine {
         st.psdIndicators[k].emissive.setHex(isActiveStation && this.doorsOpen ? 0x10b981 : 0xef4444);
       }
 
-      // Highlight stop target beacon when approaching target next station
+      // Dynamic Illuminated Stop Target Beacons & Alignment Light Feedback
       const nextIdx = this.getNextStationIndex();
-      st.stopMarkerMat.color.setHex(st.def.index === nextIdx ? 0xfbbf24 : 0x059669);
+      const isTargetNext = st.def.index === nextIdx;
+      const isExpressSkipped =
+        this.isExpressMode &&
+        st.def.index > this.startStationIndex &&
+        st.def.index < this.endStationIndex &&
+        !this.stoppingStations.has(st.def.index);
+      const errToStop = this.zMeters - st.def.distanceM; // 0 = exact nose alignment; >0 = overshot; <0 = short
+      const absErr = Math.abs(errToStop);
+
+      if (isExpressSkipped) {
+        st.stopMarkerMat.color.setHex(0x0f766e);
+        st.stopBeaconMat.color.setHex(0x14b8a6);
+        st.stopBeaconMat.emissive.setHex(0x0f766e);
+        st.stopBeaconMat.emissiveIntensity = 0.25;
+        st.stopApproachMat.emissiveIntensity = 0.15;
+      } else if (isTargetNext) {
+        const pulse = 1.55 + Math.sin(this.simTimeSec * 5.2) * 0.45;
+        let beaconColor = 0xfbbf24;
+        let beaconEmissive = 0xf59e0b;
+        let beaconIntensity = pulse;
+        let approachHex = 0xfbbf24;
+
+        if (absErr <= 0.55) {
+          // PERFECT ±0.5m sweet spot!
+          beaconColor = 0x34d399;
+          beaconEmissive = 0x10b981;
+          beaconIntensity = 2.8;
+          approachHex = 0x34d399;
+        } else if (errToStop > 1.8 && errToStop < 24) {
+          // Overshot stop target
+          beaconColor = 0xf87171;
+          beaconEmissive = 0xef4444;
+          beaconIntensity = 2.35;
+          approachHex = 0xef4444;
+        } else if (absErr <= 2.5) {
+          // GOOD stopping zone
+          beaconColor = 0x6ee7b7;
+          beaconEmissive = 0x059669;
+          beaconIntensity = 2.1;
+          approachHex = 0x10b981;
+        }
+
+        st.stopMarkerMat.color.setHex(beaconColor);
+        st.stopBeaconMat.color.setHex(beaconColor);
+        st.stopBeaconMat.emissive.setHex(beaconEmissive);
+        st.stopBeaconMat.emissiveIntensity = beaconIntensity;
+        st.stopApproachMat.color.setHex(approachHex);
+        st.stopApproachMat.emissive.setHex(approachHex);
+        st.stopApproachMat.emissiveIntensity = absErr <= 40 ? 1.25 : 0.75;
+
+        // Cast live stop-zone spotlight onto track & nose when within 180m
+        if (this.stopZonePointLight) {
+          const distAbs = Math.abs(st.def.distanceM - this.zMeters);
+          if (distAbs < 180) {
+            const stopWorldX = getTrackCenterX(st.def.distanceM) + TRACK_GAUGE_OFFSET_X;
+            this.stopZonePointLight.position.set(stopWorldX, VIADUCT_HEIGHT_M + 2.8, st.def.distanceM);
+            this.stopZonePointLight.color.setHex(beaconEmissive);
+            this.stopZonePointLight.intensity = this.weather === 'night' || this.weather === 'monsoon' ? 14 : 7;
+          } else {
+            this.stopZonePointLight.intensity = 0;
+          }
+        }
+      } else {
+        st.stopMarkerMat.color.setHex(0x059669);
+        st.stopBeaconMat.color.setHex(0x10b981);
+        st.stopBeaconMat.emissive.setHex(0x059669);
+        st.stopBeaconMat.emissiveIntensity = 0.55;
+        st.stopApproachMat.color.setHex(0x10b981);
+        st.stopApproachMat.emissive.setHex(0x059669);
+        st.stopApproachMat.emissiveIntensity = 0.35;
+      }
 
       // Animate AFC Smart Card Gate readers & swing flaps during passenger exchange
       const tapPulse = isActiveStation && this.doorsOpen ? 0.55 + Math.max(0, Math.sin(this.simTimeSec * 12)) * 1.45 : 0.35;

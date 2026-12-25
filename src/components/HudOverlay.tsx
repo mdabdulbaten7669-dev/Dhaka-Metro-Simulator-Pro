@@ -154,9 +154,9 @@ export function HudOverlay({
       ? `${Math.max(0, Math.round(hud.distanceToNextM))} m`
       : `${(hud.distanceToNextM / 1000).toFixed(2)} km`;
 
-  // Precision docking meter when approaching within 80 m of stop marker
-  const showStopGuide = !hud.doorsOpen && hud.distanceToNextM > -18 && hud.distanceToNextM < 80;
-  const markerPercent = Math.max(0, Math.min(100, ((80 - hud.distanceToNextM) / 98) * 100));
+  // Precision docking meter when approaching within 120 m of stop marker
+  const showStopGuide = !hud.doorsOpen && hud.distanceToNextM > -18 && hud.distanceToNextM < 120;
+  const markerPercent = Math.max(0, Math.min(100, ((120 - hud.distanceToNextM) / 138) * 100));
 
   const cycleWeather = () => {
     const order: WeatherPreset[] = ['morning', 'sunset', 'night', 'monsoon'];
@@ -577,20 +577,44 @@ export function HudOverlay({
           </div>
         )}
 
-        {/* Precision Docking Bar within 80 m of Station */}
+        {/* Precision Docking Bar within 120 m of Station */}
         {showStopGuide && (
-          <div className="w-64 sm:w-80 px-3 py-1.5 rounded-lg bg-[#051410]/90 border border-emerald-500/35">
+          <div
+            className={`w-68 sm:w-84 px-3 py-1.5 rounded-lg bg-[#051410]/92 border ${
+              Math.abs(hud.distanceToNextM) <= 0.55
+                ? 'border-emerald-400 shadow-lg shadow-emerald-500/20'
+                : hud.distanceToNextM < -1.8
+                  ? 'border-red-400/80'
+                  : 'border-amber-400/50'
+            }`}
+          >
             <div className="flex items-center justify-between text-[10px] font-mono-tab text-emerald-200 mb-1">
-              <span>STOP GUIDE</span>
-              <span className={Math.abs(hud.distanceToNextM) <= 0.6 ? 'text-amber-300 font-bold' : 'text-white'}>
-                {hud.distanceToNextM >= 0 ? `${hud.distanceToNextM.toFixed(1)} m ahead` : `${Math.abs(hud.distanceToNextM).toFixed(1)} m past`}
+              <span>
+                STOP TARGET · <span className="font-bengali text-amber-300">এখানে থামুন</span>
+              </span>
+              <span
+                className={
+                  Math.abs(hud.distanceToNextM) <= 0.55
+                    ? 'text-emerald-300 font-bold'
+                    : hud.distanceToNextM < -1.8
+                      ? 'text-red-300 font-bold'
+                      : 'text-white'
+                }
+              >
+                {Math.abs(hud.distanceToNextM) <= 0.55
+                  ? 'PERFECT ZONE!'
+                  : hud.distanceToNextM >= 0
+                    ? `${hud.distanceToNextM.toFixed(1)} m ahead`
+                    : `${Math.abs(hud.distanceToNextM).toFixed(1)} m past`}
               </span>
             </div>
             <div className="relative h-2.5 rounded-full bg-emerald-950 overflow-hidden border border-white/10">
-              {/* Target Stop Zone (~81.6% position = 0m) */}
+              {/* Target Stop Zone (120 / 138 = 86.96% = exact 0m alignment) */}
               <div
-                className="absolute top-0 bottom-0 w-3 -ml-1.5 bg-amber-400/80"
-                style={{ left: `${(80 / 98) * 100}%` }}
+                className={`absolute top-0 bottom-0 w-3 -ml-1.5 ${
+                  Math.abs(hud.distanceToNextM) <= 0.55 ? 'bg-emerald-400' : 'bg-amber-400/90'
+                }`}
+                style={{ left: `${(120 / 138) * 100}%` }}
               />
               {/* Train Nose Marker */}
               <div
