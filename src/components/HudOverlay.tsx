@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Camera,
@@ -14,6 +15,7 @@ import {
   DoorOpen,
   Eye,
   EyeOff,
+  FastForward,
   Lamp,
   Lightbulb,
   ListChecks,
@@ -22,6 +24,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   Sun,
   Sunset,
   Users,
@@ -57,6 +60,7 @@ interface HudOverlayProps {
   onToggleAto: () => void;
   onSetEBrake: (active: boolean) => void;
   onToggleDoors: () => void;
+  onEngageSand: () => void;
   onTriggerPa: () => void;
   onSetHorn: (active: boolean) => void;
   onSetCamera: (mode: CameraMode) => void;
@@ -110,6 +114,7 @@ export function HudOverlay({
   onToggleAto,
   onSetEBrake,
   onToggleDoors,
+  onEngageSand,
   onTriggerPa,
   onSetHorn,
   onSetCamera,
@@ -126,6 +131,8 @@ export function HudOverlay({
   onRetryRun,
 }: HudOverlayProps) {
   const [tasksOpen, setTasksOpen] = useState(false);
+  const leverTrackRef = useRef<HTMLDivElement | null>(null);
+  const [leverDragging, setLeverDragging] = useState(false);
   const completedTasks = hud.driverTasks.filter((t) => t.completed).length;
   const totalTasks = hud.driverTasks.length;
   const nextSt = STATIONS[hud.nextStationIndex] ?? STATIONS[STATIONS.length - 1];
@@ -168,6 +175,47 @@ export function HudOverlay({
 
   const beamLabel = hud.headlightMode === 2 ? 'HIGH' : hud.headlightMode === 1 ? 'LOW' : 'OFF';
 
+  const applyLeverClientY = (clientY: number) => {
+    const el = leverTrackRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    // Top = P4 (+4), middle = N (0), bottom = B4 (-4)
+    const rawNotch = Math.round(4 - frac * 8) as NotchValue;
+    if (rawNotch !== hud.notch || hud.eBrakeActive) {
+      onSetNotch(rawNotch);
+    }
+  };
+
+  const handleLeverPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setLeverDragging(true);
+    applyLeverClientY(e.clientY);
+  };
+
+  const handleLeverPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!leverDragging) return;
+    e.stopPropagation();
+    applyLeverClientY(e.clientY);
+  };
+
+  const handleLeverPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!leverDragging) return;
+    e.stopPropagation();
+    setLeverDragging(false);
+  };
+
+  const notchLabel = hud.eBrakeActive
+    ? 'EB'
+    : hud.notch > 0
+      ? `P${hud.notch}`
+      : hud.notch < 0
+        ? `B${Math.abs(hud.notch)}`
+        : 'N';
+
+  const leverThumbTopPct = ((4 - (hud.eBrakeActive ? -4 : hud.notch)) / 8) * 100;
+
   // Photo / Clean View Mode
   if (hudHidden && hud.screen === 'playing') {
     return (
@@ -206,7 +254,11 @@ export function HudOverlay({
             </span>
             <span className="text-emerald-500/35 hidden lg:inline">|</span>
             <span className="hidden lg:inline font-mono-tab text-emerald-200/90">
-              Smooth {hud.comfortPercent}%
+              Load ×{hud.passengerLoadFactor.toFixed(2)}
+            </span>
+            <span className="text-emerald-500/35 hidden xl:inline">|</span>
+            <span className="hidden xl:inline font-mono-tab text-[10px] text-emerald-300/80 uppercase">
+              {hud.activeQualityTier} · {hud.fpsEstimate}fps
             </span>
             <span className="text-emerald-500/35 hidden sm:inline">|</span>
             <span className="font-display font-bold text-amber-300 tabular-nums hidden sm:inline">
@@ -214,15 +266,31 @@ export function HudOverlay({
             </span>
           </div>
 
-          {/* Top-Center: Next Station Banner (English + Bangla) + Distance */}
-          <div className="pointer-events-auto px-3.5 py-1.5 rounded-lg bg-[#051410]/88 border border-emerald-500/30 flex items-center gap-3 min-w-0 max-w-[42vw]">
+          {/* Top-Center: Next Station Banner (English + Bangla) + Express/Depot Tag + Distance */}
+          <div className="pointer-events-auto px-3.5 py-1.5 rounded-lg bg-[#051410]/88 border border-emerald-500/30 flex items-center gap-3 min-w-0 max-w-[44vw]">
             <div className="min-w-0 text-center">
               <div className="flex items-center justify-center gap-2 text-xs sm:text-sm font-display font-bold text-white truncate">
-                <span>{nextSt.nameEn}</span>
-                <span className="font-bengali text-emerald-300 font-semibold">{nextSt.nameBn}</span>
+                {hud.isExpressMode && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-400/20 border border-amber-400/50 text-[9px] font-mono-tab text-amber-200 shrink-0">
+                    EXPRESS
+                  </span>
+                )}
+                {hud.isShuntingMode && !hud.depotCleared && (
+                  <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[9px] font-mono-tab text-sky-200 shrink-0">
+                    DEPOT
+                  </span>
+                )}
+                <span className="truncate">{nextSt.nameEn}</span>
+                <span className="font-bengali text-emerald-300 font-semibold shrink-0">{nextSt.nameBn}</span>
               </div>
               <div className="flex items-center justify-center gap-2 text-[11px] font-mono-tab text-emerald-200/85">
-                <span>{hud.inStationZone ? 'IN PLATFORM ZONE' : `NEXT: ${distText}`}</span>
+                <span>
+                  {hud.isShuntingMode && !hud.depotCleared
+                    ? `DEPOT EXIT → ${distText}`
+                    : hud.inStationZone
+                      ? 'IN PLATFORM ZONE'
+                      : `NEXT: ${distText}`}
+                </span>
                 {hud.inStationZone && hud.stopErrorM !== null && (
                   <>
                     <span>·</span>
@@ -283,24 +351,27 @@ export function HudOverlay({
           </div>
         </div>
 
-        {/* Compact 16-Dot Route Progress Strip */}
+        {/* Compact 16-Dot Route Progress Strip (dims Express skipped stations) */}
         <div className="mx-auto flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#051410]/78 border border-emerald-500/20">
           {STATIONS.map((st) => {
             const served = hud.servedStations.includes(st.index);
             const isNext = st.index === hud.nextStationIndex;
             const inRange = st.index >= hud.startStationIndex && st.index <= hud.endStationIndex;
+            const isScheduledStop = !hud.isExpressMode || hud.stoppingStations.includes(st.index);
             return (
               <div
                 key={st.id}
-                title={`${st.nameEn} (${st.nameBn})`}
+                title={`${st.nameEn} (${st.nameBn})${!isScheduledStop && inRange ? ' · Express Skip' : ''}`}
                 className={`rounded-full ${
                   isNext
                     ? 'w-2.5 h-2.5 bg-amber-300'
                     : served
                       ? 'w-2 h-2 bg-emerald-400'
-                      : inRange
-                        ? 'w-1.5 h-1.5 bg-white/35'
-                        : 'w-1 h-1 bg-white/15'
+                      : inRange && isScheduledStop
+                        ? 'w-1.5 h-1.5 bg-white/40'
+                        : inRange
+                          ? 'w-1 h-1 bg-amber-300/25'
+                          : 'w-1 h-1 bg-white/15'
                 }`}
               />
             );
@@ -399,8 +470,30 @@ export function HudOverlay({
             </div>
           )}
 
-          {/* Spacer to balance right side when no announcement */}
-          <div className="w-16 hidden sm:block shrink-0" />
+          {/* Live Track Signal Aspect Pill */}
+          <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#051410]/88 border border-emerald-500/25 shrink-0">
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${
+                hud.signalAspect === 'red'
+                  ? 'bg-red-500 animate-pulse'
+                  : hud.signalAspect === 'yellow'
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-400'
+              }`}
+            />
+            <span className="font-mono-tab text-[10px] font-bold text-white uppercase">
+              {hud.signalAspect === 'red'
+                ? 'STOP'
+                : hud.signalAspect === 'yellow'
+                  ? 'CAUTION'
+                  : 'CLEAR'}
+            </span>
+            {hud.signalDistanceM !== null && (
+              <span className="font-mono-tab text-[10px] text-amber-200">
+                {Math.round(hud.signalDistanceM)}m
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -447,9 +540,40 @@ export function HudOverlay({
           </div>
         )}
 
+        {hud.atpAlarm !== 'none' && (
+          <div
+            className={`px-3.5 py-1.5 rounded-lg border flex items-center gap-2 text-xs font-display font-bold shadow-lg ${
+              hud.atpAlarm === 'red_signal' || hud.atpAlarm === 'ebrake'
+                ? 'bg-red-950/95 border-red-400 text-red-100 animate-pulse'
+                : hud.atpAlarm === 'wheel_slip'
+                  ? 'bg-amber-950/95 border-amber-400 text-amber-100'
+                  : 'bg-orange-950/95 border-orange-400 text-orange-100'
+            }`}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {hud.atpAlarm === 'red_signal'
+                ? `ATP: RED SIGNAL HOLD${hud.signalDistanceM !== null ? ` (${Math.round(hud.signalDistanceM)}m)` : ''} — STOP`
+                : hud.atpAlarm === 'wheel_slip'
+                  ? 'MONSOON WHEEL SLIP — TAP SAND (F)'
+                  : hud.atpAlarm === 'ebrake'
+                    ? 'ATP EMERGENCY BRAKE APPLIED'
+                    : `OVERSPEED WARNING (MAX ${hud.speedLimitKmh} KM/H)`}
+            </span>
+          </div>
+        )}
+
+        {hud.cabSwitchNotice && (
+          <div className="px-3 py-1 rounded-lg bg-[#062119]/92 border border-emerald-400/50 text-emerald-100 text-[11px] font-mono-tab flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            <span>{hud.cabSwitchNotice}</span>
+          </div>
+        )}
+
         {hud.errorBanner && (
-          <div className="px-4 py-1.5 rounded-lg bg-[#0a231c]/95 border border-emerald-400/50 text-emerald-100 text-xs font-semibold">
-            {hud.errorBanner}
+          <div className="px-4 py-1.5 rounded-lg bg-[#0a231c]/95 border border-emerald-400/50 text-emerald-100 text-xs font-semibold flex items-center gap-1.5">
+            {hud.isExpressMode && <FastForward className="w-3.5 h-3.5 text-amber-300 shrink-0" />}
+            <span>{hud.errorBanner}</span>
           </div>
         )}
 
@@ -687,93 +811,132 @@ export function HudOverlay({
           </div>
 
           {controlMode === 'pro' ? (
-            <div className="p-1.5 rounded-xl bg-[#051410]/90 border border-emerald-500/30 flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-2 px-0.5">
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onSetDirection('FWD')}
-                    className={`px-2 py-0.5 rounded text-[10px] font-display font-bold flex items-center gap-0.5 border cursor-pointer transition-colors ${
-                      hud.direction === 'FWD'
-                        ? 'bg-emerald-600 text-white border-emerald-300'
-                        : 'bg-[#09211b] text-emerald-300/75 border-emerald-500/20 hover:text-white'
-                    }`}
-                    title="Forward (সামনে)"
-                  >
-                    <ArrowUp className="w-3 h-3" />
-                    <span>FWD</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSetDirection('REV')}
-                    className={`px-2 py-0.5 rounded text-[10px] font-display font-bold flex items-center gap-0.5 border cursor-pointer transition-colors ${
-                      hud.direction === 'REV'
-                        ? 'bg-amber-500 text-[#05110E] border-amber-200'
-                        : 'bg-[#1a180f] text-amber-300/75 border-amber-500/20 hover:text-amber-200'
-                    }`}
-                    title="Reverse (পিছনে)"
-                  >
-                    <ArrowDown className="w-3 h-3" />
-                    <span>REV</span>
-                  </button>
+            <div className="p-1.5 rounded-xl bg-[#051410]/90 border border-emerald-500/30 flex items-stretch gap-2">
+              <div className="flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onSetDirection('FWD')}
+                      className={`px-2 py-0.5 rounded text-[10px] font-display font-bold flex items-center gap-0.5 border cursor-pointer transition-colors ${
+                        hud.direction === 'FWD'
+                          ? 'bg-emerald-600 text-white border-emerald-300'
+                          : 'bg-[#09211b] text-emerald-300/75 border-emerald-500/20 hover:text-white'
+                      }`}
+                      title="Forward (সামনে)"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                      <span>FWD</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSetDirection('REV')}
+                      className={`px-2 py-0.5 rounded text-[10px] font-display font-bold flex items-center gap-0.5 border cursor-pointer transition-colors ${
+                        hud.direction === 'REV'
+                          ? 'bg-amber-500 text-[#05110E] border-amber-200'
+                          : 'bg-[#1a180f] text-amber-300/75 border-amber-500/20 hover:text-amber-200'
+                      }`}
+                      title="Reverse (পিছনে)"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                      <span>REV</span>
+                    </button>
+                  </div>
+
+                  <span className="text-[10px] font-mono-tab font-bold text-emerald-200">
+                    GEAR:{' '}
+                    <strong
+                      className={
+                        hud.eBrakeActive
+                          ? 'text-red-400'
+                          : hud.notch > 0
+                            ? 'text-emerald-300'
+                            : hud.notch < 0
+                              ? 'text-amber-300'
+                              : 'text-white'
+                      }
+                    >
+                      {notchLabel}
+                    </strong>
+                  </span>
                 </div>
 
-                <span className="text-[10px] font-mono-tab font-bold text-emerald-200">
-                  GEAR:{' '}
-                  <strong className={hud.eBrakeActive ? 'text-red-400' : hud.notch > 0 ? 'text-emerald-300' : hud.notch < 0 ? 'text-amber-300' : 'text-white'}>
-                    {hud.eBrakeActive
-                      ? 'EB'
-                      : hud.notch > 0
-                        ? `P${hud.notch}`
-                        : hud.notch < 0
-                          ? `B${Math.abs(hud.notch)}`
-                          : 'N'}
-                  </strong>
-                </span>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => onStepNotch(-1)}
+                    className="h-9 px-2 rounded bg-[#23190f] hover:bg-amber-800/50 border border-amber-500/35 text-amber-200 text-xs font-display font-extrabold cursor-pointer"
+                    title="Brake / Gear Down"
+                  >
+                    −
+                  </button>
+                  {NOTCH_LABELS.map((item) => {
+                    const active = hud.notch === item.val && !hud.eBrakeActive;
+                    const baseColor =
+                      item.group === 'power'
+                        ? active
+                          ? 'bg-emerald-500 text-white border-emerald-300'
+                          : 'bg-[#09211b] text-emerald-300 border-emerald-500/20 hover:bg-emerald-900/60'
+                        : item.group === 'neutral'
+                          ? active
+                            ? 'bg-slate-200 text-slate-900 border-white'
+                            : 'bg-[#0d1f1c] text-white/80 border-white/15'
+                          : active
+                            ? 'bg-amber-500 text-[#05110E] border-amber-200'
+                            : 'bg-[#1a180f] text-amber-300 border-amber-500/20 hover:bg-amber-900/40';
+                    return (
+                      <button
+                        key={item.val}
+                        type="button"
+                        onClick={() => onSetNotch(item.val)}
+                        className={`w-5.5 sm:w-6.5 md:w-7.5 h-9 rounded text-[10px] font-display font-bold border cursor-pointer transition-colors ${baseColor}`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => onStepNotch(1)}
+                    className="h-9 px-2 rounded bg-[#0c2921] hover:bg-emerald-700/60 border border-emerald-500/40 text-emerald-200 text-xs font-display font-extrabold cursor-pointer"
+                    title="Power / Gear Up"
+                  >
+                    +
+                  </button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => onStepNotch(-1)}
-                  className="h-9 px-2 rounded bg-[#23190f] hover:bg-amber-800/50 border border-amber-500/35 text-amber-200 text-xs font-display font-extrabold cursor-pointer"
-                  title="Brake / Gear Down"
+              {/* Tactile Vertical Slide Master Controller Lever */}
+              <div
+                ref={leverTrackRef}
+                onPointerDown={handleLeverPointerDown}
+                onPointerMove={handleLeverPointerMove}
+                onPointerUp={handleLeverPointerUp}
+                onPointerCancel={handleLeverPointerUp}
+                className="lever-track relative w-10 h-16 sm:h-20 rounded-lg bg-[#040f0c] border border-emerald-500/35 flex flex-col justify-between py-1 px-1 cursor-ns-resize shrink-0"
+                title="Slide Master Controller Lever vertically (P4 top · N mid · B4 bottom)"
+              >
+                <span className="text-[8px] font-mono-tab text-emerald-300/80 text-center leading-none">
+                  P4
+                </span>
+                <div className="absolute left-1.5 right-1.5 top-1/2 h-px bg-white/25 pointer-events-none" />
+                <span className="text-[8px] font-mono-tab text-amber-300/80 text-center leading-none">
+                  B4
+                </span>
+                <div
+                  className={`absolute left-0.5 right-0.5 h-4 -mt-2 rounded border shadow flex items-center justify-center text-[9px] font-display font-extrabold pointer-events-none ${
+                    hud.eBrakeActive
+                      ? 'bg-red-500 border-white text-white'
+                      : hud.notch > 0
+                        ? 'bg-emerald-500 border-emerald-200 text-white'
+                        : hud.notch < 0
+                          ? 'bg-amber-400 border-amber-100 text-[#05110E]'
+                          : 'bg-slate-200 border-white text-slate-900'
+                  }`}
+                  style={{ top: `calc(10px + ${(leverThumbTopPct / 100)} * (100% - 20px))` }}
                 >
-                  −
-                </button>
-                {NOTCH_LABELS.map((item) => {
-                  const active = hud.notch === item.val && !hud.eBrakeActive;
-                  const baseColor =
-                    item.group === 'power'
-                      ? active
-                        ? 'bg-emerald-500 text-white border-emerald-300'
-                        : 'bg-[#09211b] text-emerald-300 border-emerald-500/20 hover:bg-emerald-900/60'
-                      : item.group === 'neutral'
-                        ? active
-                          ? 'bg-slate-200 text-slate-900 border-white'
-                          : 'bg-[#0d1f1c] text-white/80 border-white/15'
-                        : active
-                          ? 'bg-amber-500 text-[#05110E] border-amber-200'
-                          : 'bg-[#1a180f] text-amber-300 border-amber-500/20 hover:bg-amber-900/40';
-                  return (
-                    <button
-                      key={item.val}
-                      type="button"
-                      onClick={() => onSetNotch(item.val)}
-                      className={`w-6 sm:w-7 md:w-8 h-9 rounded text-[10px] font-display font-bold border cursor-pointer transition-colors ${baseColor}`}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => onStepNotch(1)}
-                  className="h-9 px-2 rounded bg-[#0c2921] hover:bg-emerald-700/60 border border-emerald-500/40 text-emerald-200 text-xs font-display font-extrabold cursor-pointer"
-                  title="Power / Gear Up"
-                >
-                  +
-                </button>
+                  {notchLabel}
+                </div>
               </div>
             </div>
           ) : (
@@ -822,6 +985,23 @@ export function HudOverlay({
               />
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={onEngageSand}
+            disabled={hud.sandRemaining <= 0}
+            className={`h-14 px-2.5 sm:px-3 rounded-xl border font-display text-[10px] font-extrabold tracking-wide select-none cursor-pointer transition-colors shrink-0 flex flex-col items-center justify-center leading-tight ${
+              hud.wheelSlipActive
+                ? 'bg-amber-400 text-[#05110E] border-white animate-pulse'
+                : hud.sandActive
+                  ? 'bg-amber-500 text-[#05110E] border-amber-200'
+                  : 'bg-[#19150b]/90 hover:bg-amber-900/40 text-amber-300 border-amber-400/45 disabled:opacity-40'
+            }`}
+            title="Apply rail anti-slip sand (F)"
+          >
+            <span>SAND</span>
+            <span className="font-mono-tab text-[9px] opacity-90">{Math.round(hud.sandRemaining)}%</span>
+          </button>
 
           <button
             type="button"

@@ -30,6 +30,18 @@ export interface StationDef {
   side: 'left' | 'right' | 'center';
 }
 
+export type QualityTier = 'ultra' | 'high' | 'balanced';
+
+export type GraphicsQualitySetting = 'auto' | QualityTier;
+
+export type UiScaleSetting = 'auto' | number;
+
+export type ServicePattern = 'local' | 'express' | 'shunting';
+
+export type AtpAlarmType = 'none' | 'overspeed' | 'red_signal' | 'ebrake' | 'wheel_slip';
+
+export type SignalAspect = 'green' | 'yellow' | 'red';
+
 export interface MissionDef {
   id: string;
   number: number;
@@ -44,7 +56,9 @@ export interface MissionDef {
   rewardTaka: number;
   xpReward: number;
   difficulty: 'Easy' | 'Medium' | 'Hard' | 'Expert';
-  express?: boolean; // Optional skip pattern or tight schedule
+  express?: boolean; // Skip minor halts for express time bonus
+  stoppingStations?: number[]; // Explicit stopping station indices when express is true
+  shunting?: boolean; // Starts inside Uttara Diabari Depot Yard
 }
 
 export interface LiveryDef {
@@ -149,6 +163,8 @@ export interface PlayerSave {
     announcementLang: AnnouncementLang;
     showSpeedGuide: boolean;
     defaultWeather: WeatherPreset;
+    graphicsQuality: GraphicsQualitySetting;
+    uiScale: UiScaleSetting;
   };
 }
 
@@ -244,4 +260,18 @@ export interface HudSnapshot {
   cabinWalkZ: number;
   driverTasks: DriverTask[];
   taskToast: { title: string; rewardTaka: number } | null;
+  activeQualityTier: QualityTier;
+  fpsEstimate: number;
+  atpAlarm: AtpAlarmType;
+  signalAspect: SignalAspect;
+  signalDistanceM: number | null;
+  wheelSlipActive: boolean;
+  sandActive: boolean;
+  sandRemaining: number; // 0..100
+  passengerLoadFactor: number; // 0.85..1.35 mass scaling
+  isExpressMode: boolean;
+  isShuntingMode: boolean;
+  stoppingStations: number[];
+  depotCleared: boolean;
+  cabSwitchNotice: string | null;
 }

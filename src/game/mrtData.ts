@@ -10,6 +10,7 @@ import type {
 } from './types';
 
 export const TOTAL_LINE_LENGTH_M = 20100; // 20.1 km MRT Line-6
+export const DEPOT_START_Z_M = -235; // Uttara Diabari Depot Inspection Shed track
 export const TRAIN_LENGTH_M = 120; // 6-car train (~20m each)
 export const TRAIN_CAR_COUNT = 6;
 export const CAR_LENGTH_M = 19.6;
@@ -262,25 +263,26 @@ export const MISSIONS: MissionDef[] = [
   {
     id: 'mission-3-mirpur-express',
     number: 3,
-    titleEn: 'Mirpur Express',
+    titleEn: 'Mirpur Express Skip-Stop',
     titleBn: 'মিরপুর এক্সপ্রেস',
-    description: 'Golden sunset commuter service from Mirpur 11 through Agargaon and Bijoy Sarani to Farmgate.',
+    description: 'Golden sunset express skipping Kazipara & Shewrapara, stopping only at Mirpur 10, Agargaon, Bijoy Sarani & Farmgate.',
     startStationIndex: 4,
     endStationIndex: 10,
     weather: 'sunset',
     timeOfDayHour: 17.25,
-    targetDurationSec: 455,
-    rewardTaka: 3600,
-    xpReward: 500,
+    targetDurationSec: 390,
+    rewardTaka: 3800,
+    xpReward: 520,
     difficulty: 'Medium',
     express: true,
+    stoppingStations: [4, 5, 8, 9, 10],
   },
   {
     id: 'mission-4-rush-hour',
     number: 4,
     titleEn: 'Office Rush Hour',
     titleBn: 'অফিস আওয়ার',
-    description: 'Heavy evening demand from Agargaon to Motijheel. Tight curve limits and zero room for late braking.',
+    description: 'Heavy evening demand from Agargaon to Motijheel. Heavy passenger mass extends braking distances along tight curves.',
     startStationIndex: 8,
     endStationIndex: 15,
     weather: 'sunset',
@@ -295,7 +297,7 @@ export const MISSIONS: MissionDef[] = [
     number: 5,
     titleEn: 'Monsoon Night Shift',
     titleBn: 'বর্ষার রাত',
-    description: 'Full 20.1 km end-to-end MRT Line-6 shift in heavy night rain. Keep wipers sweeping and headlights bright.',
+    description: 'Full 20.1 km MRT Line-6 shift in heavy monsoon rain. Watch wet-rail wheel slip, use track sand, and respect red-signal holds.',
     startStationIndex: 0,
     endStationIndex: 15,
     weather: 'monsoon',
@@ -305,7 +307,51 @@ export const MISSIONS: MissionDef[] = [
     xpReward: 1200,
     difficulty: 'Expert',
   },
+  {
+    id: 'mission-6-express-corridor',
+    number: 6,
+    titleEn: 'Motijheel Non-Stop Express',
+    titleBn: 'মতিঝিল এক্সপ্রেস',
+    description: '20.1 km Express Skip-Stop across Dhaka: stops only at Uttara North, Pallabi, Mirpur 10, Agargaon, Farmgate & Motijheel.',
+    startStationIndex: 0,
+    endStationIndex: 15,
+    weather: 'morning',
+    timeOfDayHour: 8.5,
+    targetDurationSec: 840,
+    rewardTaka: 8400,
+    xpReward: 1050,
+    difficulty: 'Hard',
+    express: true,
+    stoppingStations: [0, 3, 5, 8, 10, 15],
+  },
+  {
+    id: 'mission-7-diabari-shunting',
+    number: 7,
+    titleEn: 'Diabari Depot Shunting',
+    titleBn: 'দিয়াবাড়ি ডিপো শান্টিং',
+    description: 'Power up cab inside Uttara Diabari Inspection Shed, roll out under 25 km/h yard limit, switch onto Line-6 & open doors at Uttara South.',
+    startStationIndex: 0,
+    endStationIndex: 2,
+    weather: 'morning',
+    timeOfDayHour: 6.2,
+    targetDurationSec: 230,
+    rewardTaka: 3200,
+    xpReward: 460,
+    difficulty: 'Medium',
+    shunting: true,
+  },
 ];
+
+export function getExpressStoppingStations(startIdx: number, endIdx: number): number[] {
+  const majorHubs = new Set([0, 3, 5, 8, 10, 12, 15]);
+  const list: number[] = [];
+  for (let i = startIdx; i <= endIdx; i++) {
+    if (i === startIdx || i === endIdx || majorHubs.has(i)) {
+      list.push(i);
+    }
+  }
+  return list;
+}
 
 export const LIVERIES: LiveryDef[] = [
   {
@@ -560,6 +606,8 @@ export const DEFAULT_SAVE: PlayerSave = {
     announcementLang: 'both',
     showSpeedGuide: true,
     defaultWeather: 'morning',
+    graphicsQuality: 'auto',
+    uiScale: 'auto',
   },
 };
 
@@ -636,6 +684,10 @@ export function getTrackYaw(z: number): number {
 }
 
 export function getSpeedLimitAtZ(z: number): number {
+  // Uttara Diabari Depot Yard & Turnout strictly capped at 25 km/h
+  if (z < -25) {
+    return 25;
+  }
   // Base line speed limit is 90 km/h, easing down near stations & tight curves
   let limit = 90;
   for (const st of STATIONS) {

@@ -322,14 +322,20 @@ export class CabClusterCanvas {
     direction: DirectionMode,
     doorsOpen: boolean,
     eBrake: boolean,
-    nextStation: string
+    nextStation: string,
+    extra: {
+      atpAlarm?: string;
+      wheelSlip?: boolean;
+      signalAspect?: 'green' | 'yellow' | 'red';
+      modeTag?: string;
+    } = {}
   ): void {
     const { ctx } = this;
     ctx.fillStyle = '#061411';
     ctx.fillRect(0, 0, 512, 256);
 
     // Subtle glass grid border
-    ctx.strokeStyle = '#10b981';
+    ctx.strokeStyle = extra.atpAlarm && extra.atpAlarm !== 'none' ? '#ef4444' : '#10b981';
     ctx.lineWidth = 4;
     ctx.strokeRect(6, 6, 500, 244);
 
@@ -337,9 +343,17 @@ export class CabClusterCanvas {
     ctx.fillStyle = '#0c2922';
     ctx.fillRect(10, 10, 492, 42);
     ctx.fillStyle = '#6ee7b7';
-    ctx.font = '700 20px "Oxanium", sans-serif';
+    ctx.font = '700 19px "Oxanium", sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('MRT-6 TMS  •  ATP ACTIVE', 22, 37);
+    ctx.fillText(extra.modeTag ? `MRT-6 · ${extra.modeTag}` : 'MRT-6 TMS  •  ATP ACTIVE', 22, 37);
+
+    // Live track signal lamp dot in top header
+    const sigColor =
+      extra.signalAspect === 'red' ? '#ef4444' : extra.signalAspect === 'yellow' ? '#fbbf24' : '#10b981';
+    ctx.fillStyle = sigColor;
+    ctx.beginPath();
+    ctx.arc(415, 31, 8, 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.fillStyle = direction === 'FWD' ? '#34d399' : '#fbbf24';
     ctx.textAlign = 'right';
@@ -394,18 +408,29 @@ export class CabClusterCanvas {
     ctx.font = '700 22px "Oxanium", sans-serif';
     ctx.fillText(nextStation.slice(0, 18).toUpperCase(), 248, 190);
 
-    // Status pills on cab monitor
-    ctx.fillStyle = doorsOpen ? '#f59e0b' : '#008c45';
+    // Status indicators on cab monitor
+    ctx.fillStyle = extra.wheelSlip ? '#f59e0b' : doorsOpen ? '#f59e0b' : '#008c45';
     ctx.fillRect(248, 206, 120, 30);
     ctx.fillStyle = '#05110e';
-    ctx.font = '700 15px "Oxanium", sans-serif';
+    ctx.font = '700 14px "Oxanium", sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(doorsOpen ? 'DOORS OPEN' : 'DOORS LOCK', 308, 226);
+    ctx.fillText(extra.wheelSlip ? 'WHEEL SLIP!' : doorsOpen ? 'DOORS OPEN' : 'DOORS LOCK', 308, 226);
 
-    ctx.fillStyle = eBrake ? '#dc2626' : '#13312a';
+    const hasAlarm = eBrake || (extra.atpAlarm && extra.atpAlarm !== 'none') || extra.signalAspect === 'red';
+    ctx.fillStyle = hasAlarm ? '#dc2626' : '#13312a';
     ctx.fillRect(378, 206, 110, 30);
-    ctx.fillStyle = eBrake ? '#ffffff' : '#6ee7b7';
-    ctx.fillText(eBrake ? 'E-BRAKE' : 'LINE OK', 433, 226);
+    ctx.fillStyle = hasAlarm ? '#ffffff' : '#6ee7b7';
+    ctx.fillText(
+      eBrake
+        ? 'E-BRAKE'
+        : extra.signalAspect === 'red'
+          ? 'RED HOLD'
+          : extra.atpAlarm === 'overspeed'
+            ? 'OVERSPEED'
+            : 'ATP OK',
+      433,
+      226
+    );
 
     this.texture.needsUpdate = true;
   }
@@ -413,6 +438,30 @@ export class CabClusterCanvas {
   public dispose(): void {
     this.texture.dispose();
   }
+}
+
+/** Translucent windshield monsoon mist/streak texture. */
+export function createWindshieldRainTexture(anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 256);
+  ctx.clearRect(0, 0, 512, 256);
+  for (let i = 0; i < 180; i++) {
+    const x = Math.random() * 512;
+    const y = Math.random() * 256;
+    const r = 1 + Math.random() * 2.2;
+    ctx.fillStyle = `rgba(215, 236, 250, ${0.12 + Math.random() * 0.22})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    if (Math.random() > 0.55) {
+      ctx.strokeStyle = 'rgba(210, 235, 252, 0.16)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + (Math.random() - 0.5) * 3, y + 6 + Math.random() * 14);
+      ctx.stroke();
+    }
+  }
+  return finalizeTexture(c, anisotropy, true);
 }
 
 export function createPillarLabelTexture(label: string, anisotropy: number): THREE.CanvasTexture {

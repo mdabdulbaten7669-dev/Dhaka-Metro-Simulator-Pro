@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 
 const manifestPath = 'android/app/src/main/AndroidManifest.xml';
 
@@ -24,6 +25,23 @@ if (!xml.includes('android:screenOrientation=')) {
   );
 }
 
+if (!xml.includes('android:resizeableActivity=')) {
+  xml = xml.replace(/<activity\b/, '<activity android:resizeableActivity="true"');
+} else {
+  xml = xml.replace(/android:resizeableActivity="[^"]*"/g, 'android:resizeableActivity="true"');
+}
+
+const fullConfigChanges =
+  'orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density';
+if (xml.includes('android:configChanges=')) {
+  xml = xml.replace(
+    /android:configChanges="[^"]*"/g,
+    `android:configChanges="${fullConfigChanges}"`
+  );
+} else {
+  xml = xml.replace(/<activity\b/, `<activity android:configChanges="${fullConfigChanges}"`);
+}
+
 if (!xml.includes('android:exported=')) {
   xml = xml.replace(/<activity\b/, '<activity android:exported="true"');
 }
@@ -35,4 +53,23 @@ if (!xml.includes('android.intent.action.TTS_SERVICE')) {
 }
 
 fs.writeFileSync(manifestPath, xml, 'utf8');
-console.log('Updated AndroidManifest.xml with sensorLandscape and TTS_SERVICE query.');
+
+// Edge-to-edge notch/cutout support on Android 9+ (API 28+)
+const valuesV28Dir = 'android/app/src/main/res/values-v28';
+if (fs.existsSync('android/app/src/main/res')) {
+  fs.mkdirSync(valuesV28Dir, { recursive: true });
+  const cutoutStyles = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>
+`;
+  fs.writeFileSync(path.join(valuesV28Dir, 'styles.xml'), cutoutStyles, 'utf8');
+}
+
+console.log('Updated AndroidManifest.xml (sensorLandscape, resizeableActivity, configChanges, TTS_SERVICE) and cutout styles.');

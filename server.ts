@@ -24,11 +24,45 @@ const audioAi = process.env.GEMINI_API_KEY
     })
   : null;
 
-// In-memory LRU-like cache of synthesized WAV buffers keyed by `${lang}:${text}`
-const MAX_CACHE_ENTRIES = 160;
+// Persistent /tmp + in-memory cache of synthesized WAV buffers keyed by `${lang}:${kind}:${text}`
+const CACHE_DIR = '/tmp/dhaka-metro-pa-cache';
+try {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+} catch {
+  // Ignore if /tmp is unavailable
+}
+
+const MAX_CACHE_ENTRIES = 200;
 const ttsCache = new Map<string, Buffer>();
 
-function setCacheEntry(key: string, buf: Buffer): void {
+function getSafeCacheFilename(key: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return path.join(CACHE_DIR, `pa_${(hash >>> 0).toString(16)}.wav`);
+}
+
+function getCacheEntry(key: string): Buffer | null {
+  const mem = ttsCache.get(key);
+  if (mem) return mem;
+  try {
+    const file = getSafeCacheFilename(key);
+    if (fs.existsSync(file)) {
+      const buf = fs.readFileSync(file);
+      if (buf.length > 64) {
+        setCacheEntry(key, buf, false);
+        return buf;
+      }
+    }
+  } catch {
+    // ignore disk read errors
+  }
+  return null;
+}
+
+function setCacheEntry(key: string, buf: Buffer, writeDisk = true): void {
   if (ttsCache.size >= MAX_CACHE_ENTRIES) {
     const oldestKey = ttsCache.keys().next().value;
     if (oldestKey !== undefined) {
@@ -36,15 +70,72 @@ function setCacheEntry(key: string, buf: Buffer): void {
     }
   }
   ttsCache.set(key, buf);
+  if (writeDisk) {
+    try {
+      fs.writeFileSync(getSafeCacheFilename(key), buf);
+    } catch {
+      // ignore disk write errors
+    }
+  }
 }
 
 const app = express();
 app.use(express.json({ limit: '16kb' }));
 
+async function synthesizeWithGeminiTts(
+  text: string,
+  lang: 'bn' | 'en',
+  styleInstruction: string
+): Promise<Buffer | null> {
+  if (!audioAi) return null;
+  const voice = lang === 'bn' ? 'Kore' : 'Zephyr';
+  const bcp47 = lang === 'bn' ? 'bn-BD' : 'en-GB';
+  const models = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+
+  for (const model of models) {
+    try {
+      const interaction = await audioAi.interactions.create({
+        model,
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: styleInstruction,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: bcp47,
+              voice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (audio?.data) {
+        return Buffer.from(audio.data, 'base64');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[api/announce:${model}]`, msg);
+    }
+  }
+  return null;
+}
+
 /**
  * POST /api/announce
- * Synthesizes authentic female Bangla or English Dhaka MRT Line-6 PA announcements.
- * Returns raw audio/wav (24kHz mono 16-bit PCM RIFF) for direct Web Audio API decoding.
+ * Synthesizes authentic, sweet & expressive young Bangladeshi female Bangla + short English tag
+ * Dhaka MRT Line-6 PA announcements. Returns raw audio/wav (24kHz mono PCM RIFF).
  */
 app.post('/api/announce', async (req, res) => {
   try {
@@ -67,7 +158,7 @@ app.post('/api/announce', async (req, res) => {
     }
 
     const cacheKey = `${lang}:${kind}:${rawText}`;
-    const cached = ttsCache.get(cacheKey);
+    const cached = getCacheEntry(cacheKey);
     if (cached) {
       res.setHeader('Content-Type', 'audio/wav');
       res.setHeader('Cache-Control', 'public, max-age=86400');
@@ -80,50 +171,19 @@ app.post('/api/announce', async (req, res) => {
     const styleInstruction =
       lang === 'bn'
         ? isUrgent
-          ? 'Calm, clear, authoritative female Dhaka Metro Rail public announcement voice in standard Bangladeshi Bengali. Measured, polite, reassuring safety tone.'
-          : 'Warm, calm, poised female Dhaka Metro Rail station announcer speaking standard Bangladeshi Bengali. Authentic metro train PA cadence, slight gentle pauses at punctuation, crisp pronunciation.'
+          ? 'Sweet, polite, reassuring young Bangladeshi woman Dhaka Metro announcer speaking natural conversational Dhaka Bengali. Gentle warning tone, warm smile in voice, never robotic.'
+          : 'Cute, warm, bright, natural young Bangladeshi woman Dhaka Metro Rail PA announcer. Soft melodic Dhaka Bengali intonation, welcoming smile in voice, gentle natural breath pauses, crisp non-robotic delivery.'
         : isUrgent
-          ? 'Calm, firm, clear female rapid transit public announcement voice. Measured, polite, reassuring safety cadence like a modern metro train.'
-          : 'Poised, warm, articulate female metro rail announcer with clear international transit cadence. Calm, welcoming, measured pace with gentle pauses at punctuation.';
+          ? 'Clear, gentle, reassuring young female rapid transit announcer giving a crisp short safety tag.'
+          : 'Bright, sweet, poised young female metro announcer delivering a short crisp English station tag with warm transit cadence.';
 
-    // Use two authentic natural female voices: Kore for Bangla, Zephyr for English.
-    const voice = lang === 'bn' ? 'Kore' : 'Zephyr';
-    const bcp47 = lang === 'bn' ? 'bn-BD' : 'en-GB';
-
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text: rawText,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: styleInstruction,
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: bcp47,
-            voice,
-          },
-        ],
-      },
-      store: false,
-    });
-
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
+    const wavBuffer = await synthesizeWithGeminiTts(rawText, lang, styleInstruction);
+    if (!wavBuffer) {
       res.status(502).json({ error: 'Upstream TTS returned no audio data.' });
       return;
     }
 
-    const wavBuffer = Buffer.from(audio.data, 'base64');
-    setCacheEntry(cacheKey, wavBuffer);
+    setCacheEntry(cacheKey, wavBuffer, true);
 
     res.setHeader('Content-Type', 'audio/wav');
     res.setHeader('Cache-Control', 'public, max-age=86400');

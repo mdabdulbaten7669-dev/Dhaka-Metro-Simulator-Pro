@@ -29,6 +29,7 @@ import type {
   NotchValue,
   PlayerSave,
   RunResultSummary,
+  ServicePattern,
   StopEvaluation,
   WeatherPreset,
 } from './game/types';
@@ -37,7 +38,11 @@ export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<DhakaMetroEngine | null>(null);
   const saveRef = useRef<PlayerSave>(loadPlayerSave());
-  const lastMissionRef = useRef<{ type: 'mission'; mission: MissionDef } | { type: 'free'; startIdx: number; weather: WeatherPreset } | null>(null);
+  const lastMissionRef = useRef<
+    | { type: 'mission'; mission: MissionDef }
+    | { type: 'free'; startIdx: number; weather: WeatherPreset; pattern: ServicePattern }
+    | null
+  >(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [save, setSave] = useState<PlayerSave>(() => saveRef.current);
@@ -53,6 +58,31 @@ export default function App() {
     persistPlayerSave(next);
     engineRef.current?.syncSave(next);
   }, []);
+
+  // Auto-adapt UI scale seamlessly to any Android phone / tablet / desktop display
+  useEffect(() => {
+    const updateUiScale = () => {
+      const pref = save.settings.uiScale ?? 'auto';
+      if (typeof pref === 'number') {
+        document.documentElement.style.setProperty('--ui-scale', String(pref));
+        return;
+      }
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const autoScale = Math.min(1.05, Math.max(0.74, Math.min(vw / 940, vh / 440)));
+      document.documentElement.style.setProperty('--ui-scale', autoScale.toFixed(3));
+    };
+
+    updateUiScale();
+    window.addEventListener('resize', updateUiScale);
+    window.addEventListener('orientationchange', updateUiScale);
+    window.visualViewport?.addEventListener('resize', updateUiScale);
+    return () => {
+      window.removeEventListener('resize', updateUiScale);
+      window.removeEventListener('orientationchange', updateUiScale);
+      window.visualViewport?.removeEventListener('resize', updateUiScale);
+    };
+  }, [save.settings.uiScale]);
 
   useEffect(() => {
     const el = mountRef.current;
@@ -146,6 +176,8 @@ export default function App() {
         eng.triggerManualAnnouncement();
       } else if (e.code === 'KeyU' && !e.repeat) {
         setHudHidden((h) => !h);
+      } else if (e.code === 'KeyF' && !e.repeat) {
+        eng.engageSand();
       } else if (e.code === 'KeyR' && !e.repeat) {
         eng.toggleWipers();
       } else if ((e.code === 'Escape' || e.code === 'KeyP') && !e.repeat) {
@@ -197,11 +229,15 @@ export default function App() {
     engineRef.current?.startMission(mission);
   };
 
-  const handleStartFreeDrive = (startIdx: number, weather: WeatherPreset) => {
+  const handleStartFreeDrive = (
+    startIdx: number,
+    weather: WeatherPreset,
+    pattern: ServicePattern = 'local'
+  ) => {
     setRunResult(null);
     setStopToast(null);
-    lastMissionRef.current = { type: 'free', startIdx, weather };
-    engineRef.current?.startFreeDrive(startIdx, weather);
+    lastMissionRef.current = { type: 'free', startIdx, weather, pattern };
+    engineRef.current?.startFreeDrive(startIdx, weather, pattern);
   };
 
   const handleRetryRun = () => {
@@ -211,7 +247,7 @@ export default function App() {
     if (last?.type === 'mission') {
       engineRef.current?.startMission(last.mission);
     } else if (last?.type === 'free') {
-      engineRef.current?.startFreeDrive(last.startIdx, last.weather);
+      engineRef.current?.startFreeDrive(last.startIdx, last.weather, last.pattern);
     } else {
       engineRef.current?.startQuickDrive();
     }
@@ -403,6 +439,7 @@ export default function App() {
           onToggleAto={() => engineRef.current?.toggleAto()}
           onSetEBrake={(a: boolean) => engineRef.current?.setEBrake(a)}
           onToggleDoors={() => engineRef.current?.toggleDoors()}
+          onEngageSand={() => engineRef.current?.engageSand()}
           onTriggerPa={() => engineRef.current?.triggerManualAnnouncement()}
           onSetHorn={(a: boolean) => engineRef.current?.setHorn(a)}
           onSetCamera={(m: CameraMode) => engineRef.current?.setCameraMode(m)}

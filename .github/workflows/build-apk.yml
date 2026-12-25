@@ -4,16 +4,24 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish APK files to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-android-apk:
     name: Compile Dhaka Metro Pro APK
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -33,7 +41,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Ensure Android API 37 SDK & accept licenses
+      - name: Ensure Android SDK & build-tools
         run: |
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || \
@@ -47,8 +55,10 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build web bundle
-        run: npm run build
+      - name: Typecheck & build web bundle
+        run: |
+          npm run lint
+          npm run build
 
       - name: Add or sync Capacitor Android project
         run: |
@@ -58,28 +68,79 @@ jobs:
             npx cap sync android
           fi
 
-      - name: Force sensorLandscape orientation in AndroidManifest.xml
+      - name: Patch AndroidManifest.xml & display cutout styles
         run: node scripts/patch-android-manifest.mjs
 
       - name: Sync web assets to Android
         run: npx cap sync android
 
-      - name: Build Debug APK
+      - name: Build Debug & Release APKs
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug assembleRelease --no-daemon --stacktrace
 
-      - name: Copy APK to apk-output
+      - name: Sign Release APK & collect outputs
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           mkdir -p apk-output
-          cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/Dhaka-Metro-Simulator-Pro.apk
-          ls -lh apk-output/Dhaka-Metro-Simulator-Pro.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/Dhaka-Metro-Simulator-Pro-Debug.apk
 
-      - name: Upload APK artifact
+          UNSIGNED_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
+            KS_PASS="${RELEASE_KEYSTORE_PASSWORD:-android}"
+            KS_ALIAS="${RELEASE_KEY_ALIAS:-dhakametro}"
+            KEY_PASS="${RELEASE_KEY_PASSWORD:-$KS_PASS}"
+          else
+            KS_PASS="dhakametropro2026"
+            KS_ALIAS="dhakametropro"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v -keystore release.keystore -alias "$KS_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=TechSomadhan, OU=Mobile, O=DhakaMetroPro, L=Dhaka, S=Dhaka, C=BD"
+          fi
+
+          if [ -n "$ZIPALIGN" ] && [ -n "$APKSIGNER" ] && [ -f "$UNSIGNED_APK" ]; then
+            "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" aligned-release.apk
+            "$APKSIGNER" sign --ks release.keystore --ks-key-alias "$KS_ALIAS" \
+              --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" \
+              --out apk-output/Dhaka-Metro-Simulator-Pro-Release.apk aligned-release.apk
+          else
+            cp "$UNSIGNED_APK" apk-output/Dhaka-Metro-Simulator-Pro-Release.apk
+          fi
+
+          ls -lh apk-output/
+
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Dhaka-Metro-Simulator-Pro-APK
-          path: apk-output/Dhaka-Metro-Simulator-Pro.apk
+          name: Dhaka-Metro-Simulator-Pro-APKs
+          path: apk-output/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish APKs to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          name: Dhaka Metro Simulator Pro (${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }})
+          body: |
+            Automated Android APK build for **Dhaka Metro Simulator: MRT Line-6 Pro** (`com.techsomadhan.dhakametropro`).
+
+            - **Dhaka-Metro-Simulator-Pro-Release.apk**: Signed installable release build (recommended for Android phones)
+            - **Dhaka-Metro-Simulator-Pro-Debug.apk**: Debug build
+          files: |
+            apk-output/Dhaka-Metro-Simulator-Pro-Release.apk
+            apk-output/Dhaka-Metro-Simulator-Pro-Debug.apk
+          prerelease: false
+          make_latest: true

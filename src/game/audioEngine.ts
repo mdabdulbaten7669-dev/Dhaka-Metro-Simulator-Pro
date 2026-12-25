@@ -21,11 +21,18 @@ export class MetroAudioEngine {
   private paBufferCache = new Map<string, AudioBuffer>();
   private paInflightCache = new Map<string, Promise<AudioBuffer | null>>();
 
-  // Continuous traction inverter nodes (smooth sinusoidal VVVF hum)
+  // Continuous traction inverter nodes (authentic multi-harmonic GTO/IGBT VVVF hum)
   private vvvfOsc1: OscillatorNode | null = null;
   private vvvfOsc2: OscillatorNode | null = null;
+  private vvvfOsc3: OscillatorNode | null = null;
   private vvvfGain: GainNode | null = null;
   private vvvfFilter: BiquadFilterNode | null = null;
+
+  // Curve flange steel resonance & cyclic underbody air compressor
+  private flangeGain: GainNode | null = null;
+  private flangeFilter: BiquadFilterNode | null = null;
+  private compressorOsc: OscillatorNode | null = null;
+  private compressorGain: GainNode | null = null;
 
   // Smooth aerodynamic rail glide & ambient rain
   private rumbleGain: GainNode | null = null;
@@ -377,39 +384,86 @@ export class MetroAudioEngine {
       }
       this.noiseBuffer = noiseBuf;
 
-      // Pure, silky VVVF sinusoidal traction hum (NO harsh buzzing/clicking!)
+      // Authentic Japanese-style multi-harmonic VVVF traction hum (smooth & melodic!)
       const vvvfFilter = ctx.createBiquadFilter();
       vvvfFilter.type = 'lowpass';
-      vvvfFilter.frequency.value = 950;
-      vvvfFilter.Q.value = 0.9;
+      vvvfFilter.frequency.value = 1150;
+      vvvfFilter.Q.value = 1.1;
 
       const vvvfGain = ctx.createGain();
       vvvfGain.gain.value = 0.0;
 
       const osc1 = ctx.createOscillator();
       osc1.type = 'sine';
-      osc1.frequency.value = 180;
+      osc1.frequency.value = 172;
 
       const osc2 = ctx.createOscillator();
-      osc2.type = 'sine';
-      osc2.frequency.value = 360;
+      osc2.type = 'triangle';
+      osc2.frequency.value = 344;
+
+      const osc3 = ctx.createOscillator();
+      osc3.type = 'sine';
+      osc3.frequency.value = 516;
 
       const osc2SubGain = ctx.createGain();
-      osc2SubGain.gain.value = 0.28;
+      osc2SubGain.gain.value = 0.22;
+
+      const osc3SubGain = ctx.createGain();
+      osc3SubGain.gain.value = 0.14;
 
       osc1.connect(vvvfFilter);
       osc2.connect(osc2SubGain);
       osc2SubGain.connect(vvvfFilter);
+      osc3.connect(osc3SubGain);
+      osc3SubGain.connect(vvvfFilter);
       vvvfFilter.connect(vvvfGain);
       vvvfGain.connect(ambientBus);
 
       osc1.start();
       osc2.start();
+      osc3.start();
 
       this.vvvfOsc1 = osc1;
       this.vvvfOsc2 = osc2;
+      this.vvvfOsc3 = osc3;
       this.vvvfFilter = vvvfFilter;
       this.vvvfGain = vvvfGain;
+
+      // Subtle steel curve flange resonance on curved viaduct spans
+      const flangeSource = ctx.createBufferSource();
+      flangeSource.buffer = noiseBuf;
+      flangeSource.loop = true;
+
+      const flangeFilter = ctx.createBiquadFilter();
+      flangeFilter.type = 'bandpass';
+      flangeFilter.frequency.value = 2150;
+      flangeFilter.Q.value = 6.5;
+
+      const flangeGain = ctx.createGain();
+      flangeGain.gain.value = 0;
+
+      flangeSource.connect(flangeFilter);
+      flangeFilter.connect(flangeGain);
+      flangeGain.connect(ambientBus);
+      flangeSource.start();
+      this.flangeFilter = flangeFilter;
+      this.flangeGain = flangeGain;
+
+      // Soft underbody air compressor pulse when parked / charging air reservoirs
+      const compOsc = ctx.createOscillator();
+      compOsc.type = 'triangle';
+      compOsc.frequency.value = 54;
+      const compFilter = ctx.createBiquadFilter();
+      compFilter.type = 'lowpass';
+      compFilter.frequency.value = 140;
+      const compGain = ctx.createGain();
+      compGain.gain.value = 0;
+      compOsc.connect(compFilter);
+      compFilter.connect(compGain);
+      compGain.connect(ambientBus);
+      compOsc.start();
+      this.compressorOsc = compOsc;
+      this.compressorGain = compGain;
 
       // Smooth Continuous Welded Rail wind/rolling glide (filtered pink noise)
       const rumbleSource = ctx.createBufferSource();
@@ -546,7 +600,8 @@ export class MetroAudioEngine {
     eBrake: boolean,
     isRaining: boolean,
     inInterior: boolean,
-    isPlaying: boolean
+    isPlaying: boolean,
+    curveFactor = 0
   ): void {
     if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
@@ -554,6 +609,8 @@ export class MetroAudioEngine {
 
     if (!isPlaying) {
       this.vvvfGain?.gain.setTargetAtTime(0, now, 0.1);
+      this.flangeGain?.gain.setTargetAtTime(0, now, 0.12);
+      this.compressorGain?.gain.setTargetAtTime(0, now, 0.15);
       this.rumbleGain?.gain.setTargetAtTime(0, now, 0.1);
       this.rainGain?.gain.setTargetAtTime(isRaining && !this.muted ? 0.04 : 0, now, 0.25);
       return;
@@ -561,40 +618,62 @@ export class MetroAudioEngine {
 
     const cabDamp = inInterior ? 0.56 : 0.92;
 
-    // 1. Silky Japanese-style VVVF inverter harmonic glide (ZERO harsh buzz!)
-    let vvvfFreq = 165;
-    if (absSpeed < 16) {
-      vvvfFreq = 165 + absSpeed * 9.5;
-    } else if (absSpeed < 34) {
-      vvvfFreq = 315 + (absSpeed - 16) * 14;
+    // 1. Multi-step Japanese MRT-6 VVVF inverter harmonic song (stepped PWM transitions)
+    let vvvfFreq = 162;
+    let harmonicRatio = 1.498;
+    if (absSpeed < 14) {
+      vvvfFreq = 162 + absSpeed * 8.5;
+      harmonicRatio = 1.498;
+    } else if (absSpeed < 28) {
+      vvvfFreq = 281 + (absSpeed - 14) * 14.2;
+      harmonicRatio = 1.333; // Subtle fourth-interval step transition
+    } else if (absSpeed < 44) {
+      vvvfFreq = 480 + (absSpeed - 28) * 11.5;
+      harmonicRatio = 1.25;
     } else {
-      vvvfFreq = 565 + Math.min(280, (absSpeed - 34) * 5.2);
+      vvvfFreq = 664 + Math.min(260, (absSpeed - 44) * 4.9);
+      harmonicRatio = 1.498;
     }
 
-    const effort = Math.max(Math.abs(throttleForce), eBrake ? 0.8 : 0);
-    const vvvfTarget = absSpeed > 0.6 ? Math.min(0.055, (0.01 + effort * 0.036) * cabDamp) : 0;
-    this.vvvfOsc1?.frequency.setTargetAtTime(vvvfFreq, now, 0.09);
-    this.vvvfOsc2?.frequency.setTargetAtTime(vvvfFreq * 1.498, now, 0.09);
-    this.vvvfFilter?.frequency.setTargetAtTime(Math.min(1400, vvvfFreq * 1.65), now, 0.1);
-    this.vvvfGain?.gain.setTargetAtTime(vvvfTarget, now, 0.12);
+    const effort = Math.max(Math.abs(throttleForce), eBrake ? 0.85 : 0);
+    const vvvfTarget = absSpeed > 0.5 ? Math.min(0.062, (0.011 + effort * 0.04) * cabDamp) : 0;
+    this.vvvfOsc1?.frequency.setTargetAtTime(vvvfFreq, now, 0.08);
+    this.vvvfOsc2?.frequency.setTargetAtTime(vvvfFreq * harmonicRatio, now, 0.08);
+    this.vvvfOsc3?.frequency.setTargetAtTime(vvvfFreq * 2.0, now, 0.08);
+    this.vvvfFilter?.frequency.setTargetAtTime(Math.min(1650, vvvfFreq * 1.78), now, 0.1);
+    this.vvvfGain?.gain.setTargetAtTime(vvvfTarget, now, 0.11);
 
-    // 2. Smooth Continuous Welded Rail rolling air-glide (real stereo WAV if loaded, fallback pink noise)
-    const rumbleTarget = absSpeed > 0.5 ? Math.min(0.16, (absSpeed / 90) * 0.14 * cabDamp) : 0;
+    // 2. Smooth Continuous Welded Rail rolling air-glide
+    const rumbleTarget = absSpeed > 0.5 ? Math.min(0.17, (absSpeed / 90) * 0.15 * cabDamp) : 0;
     if (this.sfxCwrGain) {
       this.sfxCwrGain.gain.setTargetAtTime(rumbleTarget * 1.45, now, 0.16);
       this.rumbleGain?.gain.setTargetAtTime(0, now, 0.16);
     } else {
-      this.rumbleFilter?.frequency.setTargetAtTime(85 + absSpeed * 2.1, now, 0.15);
+      this.rumbleFilter?.frequency.setTargetAtTime(88 + absSpeed * 2.2, now, 0.15);
       this.rumbleGain?.gain.setTargetAtTime(rumbleTarget, now, 0.15);
     }
 
-    // Subtle elevated Dhaka ambient bed when cruising slowly or parked at stations
+    // 3. Subtle steel curve flange shimmer on tighter viaduct bends
+    const flangeTarget =
+      absSpeed > 14 && curveFactor > 0.25
+        ? Math.min(0.048, (curveFactor - 0.25) * 0.06 * Math.min(1, absSpeed / 65) * cabDamp)
+        : 0;
+    this.flangeFilter?.frequency.setTargetAtTime(1950 + absSpeed * 9, now, 0.15);
+    this.flangeGain?.gain.setTargetAtTime(flangeTarget, now, 0.18);
+
+    // 4. Cyclic air compressor hum when stopped / charging air brakes
+    const cyclePhase = (now % 18) < 5.5;
+    const compTarget = absSpeed < 3 && cyclePhase ? 0.018 * cabDamp : 0;
+    this.compressorOsc?.frequency.setTargetAtTime(52 + Math.sin(now * 8) * 1.5, now, 0.2);
+    this.compressorGain?.gain.setTargetAtTime(compTarget, now, 0.35);
+
+    // Elevated Dhaka ambient bed
     if (this.sfxAmbientGain) {
       const ambLevel = isRaining ? 0.02 : inInterior ? 0.035 : 0.085;
       this.sfxAmbientGain.gain.setTargetAtTime(ambLevel, now, 0.25);
     }
 
-    // 3. Occasional very soft low cushioned expansion-joint pulse (NO kot-kot knocking!)
+    // 5. Gentle cushioned viaduct expansion-joint hum (NO harsh kot-kot)
     if (absSpeed > 32 && !this.paDucking) {
       const interval = Math.max(1.35, 62.0 / Math.max(absSpeed, 32));
       if (now - this.lastSoftSeamTime >= interval) {
@@ -603,14 +682,14 @@ export class MetroAudioEngine {
       }
     }
 
-    // 4. Pneumatic brake hiss edge
+    // 6. Pneumatic brake hiss edge
     const brakingHard = (throttleForce < -0.58 || eBrake) && absSpeed > 3;
     if (brakingHard && !this.wasBrakingHard) {
-      this.playBrakeHiss(eBrake ? 0.42 : 0.18);
+      this.playBrakeHiss(eBrake ? 0.44 : 0.2);
     }
     this.wasBrakingHard = brakingHard;
 
-    // 5. Monsoon rain ambience (real stereo WAV if loaded)
+    // 7. Monsoon rain ambience
     const rainTarget = isRaining ? (inInterior ? 0.09 : 0.18) : 0;
     if (this.sfxRainGain) {
       this.sfxRainGain.gain.setTargetAtTime(rainTarget, now, 0.25);
@@ -793,6 +872,65 @@ export class MetroAudioEngine {
     src.stop(now + 0.9);
   }
 
+  public playAtpAlarm(urgent = false): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const tones = urgent ? [2350, 1850, 2350] : [2150, 2150];
+    tones.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.14);
+      gain.gain.linearRampToValueAtTime(urgent ? 0.075 : 0.055, now + idx * 0.14 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.11);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 0.12);
+    });
+  }
+
+  public playSandSound(): void {
+    this.unlock();
+    if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 2600;
+    filter.Q.value = 1.1;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.065, now + 0.04);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.ambientBusGain);
+    src.start(now);
+    src.stop(now + 0.48);
+  }
+
+  public playSwitchClick(): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(160, now + 0.035);
+    gain.gain.setValueAtTime(0.075, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.045);
+  }
+
   public playSparkCrack(): void {
     // Keep very subtle so it never sounds like harsh popping
     if (!this.ctx || !this.ambientBusGain || !this.noiseBuffer || this.muted) return;
@@ -871,8 +1009,8 @@ export class MetroAudioEngine {
             await TextToSpeech.speak({
               text,
               lang: 'bn-IN',
-              rate: 0.92,
-              pitch: 1.08,
+              rate: 0.96,
+              pitch: 1.15,
               volume: Math.max(0.2, Math.min(1, this.volume)),
             });
             return true;
@@ -885,8 +1023,8 @@ export class MetroAudioEngine {
         text,
         lang: targetLang,
         voice: picked?.voice,
-        rate: lang === 'bn' ? 0.92 : 0.94,
-        pitch: 1.08,
+        rate: lang === 'bn' ? 0.96 : 0.98,
+        pitch: lang === 'bn' ? 1.16 : 1.12,
         volume: Math.max(0.2, Math.min(1, this.volume)),
       });
       return true;
@@ -909,8 +1047,8 @@ export class MetroAudioEngine {
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = lang === 'bn' ? voice?.lang || 'bn-BD' : voice?.lang || 'en-GB';
       if (voice) utter.voice = voice;
-      utter.rate = lang === 'bn' ? 0.92 : 0.95;
-      utter.pitch = 1.08;
+      utter.rate = lang === 'bn' ? 0.96 : 0.98;
+      utter.pitch = lang === 'bn' ? 1.16 : 1.12;
       utter.volume = Math.min(1, this.volume * 0.95);
       utter.onend = onDone;
       utter.onerror = onDone;
@@ -1063,11 +1201,15 @@ export class MetroAudioEngine {
     }, 640);
   }
 
-  public announceWelcome(destination: StationDef): void {
+  public announceWelcome(destination: StationDef, isExpress = false): void {
     this.triggerAnnouncement(
       'welcome',
-      `আসসালামু আলাইকুম। ঢাকা মেট্রোরেল এমআরটি লাইন-৬ এ আপনাকে স্বাগতম। এই ট্রেনটি ${destination.nameBn} অভিমুখে যাত্রা করবে। যাত্রা শেষে বের হওয়ার সময় অনুগ্রহ করে আপনার এমআরটি পাস অথবা র‍্যাপিড পাস পাঞ্চ করুন।`,
-      `Good day, and welcome aboard Dhaka Metro Rail, MRT Line-6. This train is bound for ${destination.nameEn}. Please remember to tap your MRT Pass or Rapid Pass at the exit gates.`,
+      isExpress
+        ? `আসসালামু আলাইকুম! ঢাকা মেট্রো এক্সপ্রেস সার্ভিসে স্বাগতম। এই ট্রেনটি ${destination.nameBn} পর্যন্ত যাবে, বের হওয়ার সময় আপনার কার্ড পাঞ্চ করবেন।`
+        : `আসসালামু আলাইকুম! ঢাকা মেট্রোরেলে আপনাকে স্বাগতম। আমাদের গন্তব্য ${destination.nameBn}, বের হওয়ার সময় আপনার র‍্যাপিড পাস বা এমআরটি পাস পাঞ্চ করবেন।`,
+      isExpress
+        ? `Welcome to Dhaka Metro Express bound for ${destination.nameEn}.`
+        : `Welcome aboard MRT Line-6 for ${destination.nameEn}. Tap pass at exit.`,
       12500
     );
   }
@@ -1075,9 +1217,9 @@ export class MetroAudioEngine {
   public announceDoorClosing(): void {
     this.triggerAnnouncement(
       'door_closing',
-      'দরজা বন্ধ হচ্ছে। অনুগ্রহ করে দরজা থেকে নিরাপদ দূরত্ব বজায় রাখুন এবং হলুদ দাগের ভেতরে দাঁড়ান।',
-      'Doors closing. Please stand clear of the doors and stay behind the yellow line.',
-      8500
+      'দরজা বন্ধ হচ্ছে, অনুগ্রহ করে হলুদ দাগের ভেতরে নিরাপদে দাঁড়ান।',
+      'Doors closing. Stand clear.',
+      8000
     );
   }
 
@@ -1085,9 +1227,9 @@ export class MetroAudioEngine {
     if (isTerminus && arriving) {
       this.triggerAnnouncement(
         'terminus',
-        `আমরা এখন সর্বশেষ স্টেশন ${station.nameBn} এ পৌঁছাচ্ছি। নামার সময় অনুগ্রহ করে আপনার সাথে থাকা জিনিসপত্র দেখে নিন এবং গেট পার হতে আপনার কার্ড ট্যাপ করুন। ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ।`,
-        `We are now arriving at the terminal station, ${station.nameEn}. Please take all your belongings with you, and tap your smart card at the fare gates. Thank you for traveling with Dhaka Metro Rail.`,
-        14000
+        `আমরা এখন শেষ স্টেশন ${station.nameBn}-এ পৌঁছাচ্ছি। নামার সময় নিজের জিনিসপত্র সাথে নিন, ঢাকা মেট্রোরেলে ভ্রমণের জন্য ধন্যবাদ!`,
+        `Arriving terminal: ${station.nameEn}. Thank you.`,
+        13500
       );
       return;
     }
@@ -1095,27 +1237,45 @@ export class MetroAudioEngine {
     if (arriving) {
       this.triggerAnnouncement(
         'arriving',
-        `আমরা এখন ${station.nameBn} স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে। নামার সময় ট্রেন ও প্ল্যাটফর্মের মধ্যকার ফাঁকা স্থান সম্পর্কে সতর্ক থাকুন।`,
-        `Now arriving at ${station.nameEn} station. Doors will open on the right. Please mind the gap between the train and the platform.`,
-        12000,
+        `আমরা এখন ${station.nameBn} স্টেশনে পৌঁছাচ্ছি। দরজা ডান দিকে খুলবে, নামার সময় একটু দেখে নামবেন।`,
+        `Arriving: ${station.nameEn}. Doors right.`,
+        11500,
         station.id
       );
     } else {
       this.triggerAnnouncement(
         'next_station',
         `পরবর্তী স্টেশন, ${station.nameBn}। দরজা ডান দিকে খুলবে।`,
-        `The next station is ${station.nameEn}. Doors will open on the right.`,
-        9200,
+        `Next station: ${station.nameEn}.`,
+        9000,
         station.id
       );
     }
   }
 
+  public announceExpressSkip(skipped: StationDef, nextStop: StationDef): void {
+    this.triggerAnnouncement(
+      'manual',
+      `এটি এক্সপ্রেস ট্রেন, আমরা ${skipped.nameBn} স্টেশনটি অতিক্রম করছি। পরবর্তী বিরতি ${nextStop.nameBn}।`,
+      `Express bypass: ${skipped.nameEn}. Next stop: ${nextStop.nameEn}.`,
+      8500
+    );
+  }
+
+  public announceDepotReady(): void {
+    this.triggerAnnouncement(
+      'manual',
+      'উত্তরা দিয়াবাড়ি ডিপো থেকে মূল লাইনে প্রবেশ করছে। অনুগ্রহ করে ২৫ কিলোমিটার গতিসীমা মেনে চলুন।',
+      'Entering mainline from Diabari Depot.',
+      8500
+    );
+  }
+
   public announceEBrake(): void {
     this.triggerAnnouncement(
       'ebrake',
-      'জরুরি ব্রেক প্রয়োগ করা হয়েছে। অনুগ্রহ করে শান্ত থাকুন এবং হাতল শক্ত করে ধরে রাখুন।',
-      'Attention passengers. The emergency brake has been applied. Please remain calm and hold onto the handrails.',
+      'জরুরি ব্রেক প্রয়োগ করা হয়েছে, দয়া করে শান্ত থাকুন এবং হাতল ধরে দাঁড়ান।',
+      'Emergency brake applied.',
       8500
     );
   }

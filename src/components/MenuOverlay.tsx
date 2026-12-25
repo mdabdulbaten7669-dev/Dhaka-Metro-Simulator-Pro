@@ -37,10 +37,13 @@ import {
 import type {
   ControlMode,
   FarePolicy,
+  GraphicsQualitySetting,
   LiveryId,
   MenuTab,
   MissionDef,
   PlayerSave,
+  ServicePattern,
+  UiScaleSetting,
   WeatherPreset,
 } from '../game/types';
 
@@ -49,7 +52,7 @@ interface MenuOverlayProps {
   activeWeather: WeatherPreset;
   onStartQuickDrive: () => void;
   onStartMission: (mission: MissionDef) => void;
-  onStartFreeDrive: (startStationIdx: number, weather: WeatherPreset) => void;
+  onStartFreeDrive: (startStationIdx: number, weather: WeatherPreset, pattern?: ServicePattern) => void;
   onPreviewWeather: (weather: WeatherPreset) => void;
   onBuyUpgrade: (key: 'braking' | 'acceleration' | 'headlights') => void;
   onSelectOrBuyLivery: (id: LiveryId) => void;
@@ -89,6 +92,7 @@ export function MenuOverlay({
   const [tab, setTab] = useState<MenuTab>('home');
   const [freeStartIdx, setFreeStartIdx] = useState(0);
   const [freeWeather, setFreeWeather] = useState<WeatherPreset>(activeWeather);
+  const [freePattern, setFreePattern] = useState<ServicePattern>('local');
   const rank = getRankInfo(save.xp);
   const nextMission = MISSIONS.find((m) => !save.completedMissions.includes(m.id)) ?? MISSIONS[0];
 
@@ -326,11 +330,23 @@ export function MenuOverlay({
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2 text-xs text-emerald-300/85">
-                        <span>
-                          Mission {m.number} · {m.difficulty} · {WEATHER_META[m.weather].short}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span>
+                            Mission {m.number} · {m.difficulty} · {WEATHER_META[m.weather].short}
+                          </span>
+                          {m.express && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-400/20 border border-amber-400/50 text-[9px] font-mono-tab font-bold text-amber-200">
+                              EXPRESS SKIP-STOP
+                            </span>
+                          )}
+                          {m.shunting && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[9px] font-mono-tab font-bold text-sky-200">
+                              DEPOT SHUNTING
+                            </span>
+                          )}
+                        </div>
                         {done && (
-                          <span className="flex items-center gap-1 text-emerald-400 font-semibold">
+                          <span className="flex items-center gap-1 text-emerald-400 font-semibold shrink-0">
                             <Check className="w-3.5 h-3.5" /> Cleared
                           </span>
                         )}
@@ -374,28 +390,66 @@ export function MenuOverlay({
               </div>
 
               <div>
-                <div className="text-xs font-medium text-emerald-300 mb-2">Starting Station</div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-                  {STATIONS.slice(0, 15).map((st) => (
+                <div className="text-xs font-medium text-emerald-300 mb-2">Service Pattern</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'local', title: 'Local All-Stop', desc: 'Serve every station ahead' },
+                      { id: 'express', title: 'Express Skip-Stop', desc: 'Fast skip-stop hubs with bonus' },
+                      { id: 'shunting', title: 'Diabari Depot Shunt', desc: 'Depart Uttara Depot Yard (25 km/h)' },
+                    ] as Array<{ id: ServicePattern; title: string; desc: string }>
+                  ).map((pat) => (
                     <button
-                      key={st.id}
+                      key={pat.id}
                       type="button"
-                      onClick={() => setFreeStartIdx(st.index)}
-                      className={`p-2 rounded-lg text-left cursor-pointer border transition-colors ${
-                        freeStartIdx === st.index
+                      onClick={() => {
+                        setFreePattern(pat.id);
+                        if (pat.id === 'shunting') setFreeStartIdx(0);
+                      }}
+                      className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                        freePattern === pat.id
                           ? 'bg-emerald-600/35 border-emerald-400 text-white'
                           : 'bg-[#081F19]/85 border-emerald-500/15 text-emerald-100/80 hover:border-emerald-400/50'
                       }`}
                     >
-                      <div className="text-[11px] font-mono-tab text-emerald-300">
-                        {String(st.index + 1).padStart(2, '0')} · {(st.distanceM / 1000).toFixed(1)} km
-                      </div>
-                      <div className="text-xs font-semibold truncate mt-0.5">{st.nameEn}</div>
-                      <div className="font-bengali text-[11px] text-emerald-200/70 truncate">
-                        {st.nameBn}
-                      </div>
+                      <div className="text-xs font-bold">{pat.title}</div>
+                      <div className="text-[11px] text-emerald-200/75 mt-0.5">{pat.desc}</div>
                     </button>
                   ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-xs font-medium text-emerald-300 mb-2">
+                  Starting Station {freePattern === 'shunting' ? '(Locked to Uttara North Depot)' : ''}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                  {STATIONS.slice(0, 15).map((st) => {
+                    const disabled = freePattern === 'shunting' && st.index !== 0;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => setFreeStartIdx(st.index)}
+                        className={`p-2 rounded-lg text-left border transition-colors ${
+                          disabled
+                            ? 'bg-[#061511]/60 border-emerald-500/10 text-emerald-100/35 cursor-not-allowed'
+                            : freeStartIdx === st.index
+                              ? 'bg-emerald-600/35 border-emerald-400 text-white cursor-pointer'
+                              : 'bg-[#081F19]/85 border-emerald-500/15 text-emerald-100/80 hover:border-emerald-400/50 cursor-pointer'
+                        }`}
+                      >
+                        <div className="text-[11px] font-mono-tab text-emerald-300">
+                          {String(st.index + 1).padStart(2, '0')} · {(st.distanceM / 1000).toFixed(1)} km
+                        </div>
+                        <div className="text-xs font-semibold truncate mt-0.5">{st.nameEn}</div>
+                        <div className="font-bengali text-[11px] text-emerald-200/70 truncate">
+                          {st.nameBn}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -428,11 +482,19 @@ export function MenuOverlay({
 
               <button
                 type="button"
-                onClick={() => onStartFreeDrive(freeStartIdx, freeWeather)}
+                onClick={() =>
+                  onStartFreeDrive(freePattern === 'shunting' ? 0 : freeStartIdx, freeWeather, freePattern)
+                }
                 className="flex items-center gap-2 px-6 py-3 rounded-lg bg-[#00A651] hover:bg-emerald-500 text-white font-display font-bold text-sm cursor-pointer transition-colors"
               >
                 <Play className="w-4 h-4 fill-current" />
-                <span>Depart from {STATIONS[freeStartIdx].nameEn}</span>
+                <span>
+                  {freePattern === 'shunting'
+                    ? 'Depart Uttara Diabari Depot'
+                    : freePattern === 'express'
+                      ? `Express from ${STATIONS[freeStartIdx].nameEn}`
+                      : `Depart from ${STATIONS[freeStartIdx].nameEn}`}
+                </span>
               </button>
             </div>
           )}
@@ -904,6 +966,67 @@ export function MenuOverlay({
                 </div>
               </div>
 
+              <div className="flex items-center justify-between gap-2 py-2 border-t border-emerald-500/15">
+                <div>
+                  <div className="text-xs font-semibold text-white">Graphics Quality & Phone Scaler</div>
+                  <div className="text-[11px] text-emerald-200/70">Auto adapts bloom & shadows to maintain smooth FPS</div>
+                </div>
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#09201a] border border-emerald-500/20">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto' },
+                      { id: 'ultra', label: 'Ultra' },
+                      { id: 'high', label: 'High' },
+                      { id: 'balanced', label: 'Bal' },
+                    ] as Array<{ id: GraphicsQualitySetting; label: string }>
+                  ).map((q) => (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ graphicsQuality: q.id })}
+                      className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                        (save.settings.graphicsQuality ?? 'auto') === q.id
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-emerald-200/75 hover:text-white'
+                      }`}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <div>
+                  <div className="text-xs font-semibold text-white">Display Auto-Scale</div>
+                  <div className="text-[11px] text-emerald-200/70">Fit HUD controls cleanly to any phone screen size</div>
+                </div>
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#09201a] border border-emerald-500/20">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto Fit' },
+                      { id: 0.85, label: '85%' },
+                      { id: 0.95, label: '95%' },
+                      { id: 1, label: '100%' },
+                      { id: 1.1, label: '110%' },
+                    ] as Array<{ id: UiScaleSetting; label: string }>
+                  ).map((sc) => (
+                    <button
+                      key={String(sc.id)}
+                      type="button"
+                      onClick={() => onUpdateSettings({ uiScale: sc.id })}
+                      className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                        (save.settings.uiScale ?? 'auto') === sc.id
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-emerald-200/75 hover:text-white'
+                      }`}
+                    >
+                      {sc.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="pt-3 border-t border-emerald-500/15 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-[11px] text-emerald-200/70">
                   <Shield className="w-4 h-4 text-emerald-400" />
@@ -930,7 +1053,7 @@ export function MenuOverlay({
             Interactive MRT Line-6 Route (20.1 km · Click station to start Free Drive)
           </span>
           <span className="font-mono-tab text-emerald-300 hidden sm:inline">
-            W/S Notch · Space Door · A PA · G ATO · H Horn · C Cam · L Light · E E-Brake
+            W/S Notch · Space Door · F Sand · A PA · G ATO · H Horn · C Cam · L Light · E E-Brake
           </span>
         </div>
         <div className="relative flex items-center justify-between gap-1 overflow-x-auto pb-1">
